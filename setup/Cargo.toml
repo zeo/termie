@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 miniz_oxide = "0.9"
-windows = { version = "0.62.2", features = [
+windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
