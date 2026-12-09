@@ -128,7 +128,7 @@ jobs:
           Invoke-RotPack sign "dist\termie-$ver-setup.exe" "dist\termie-$ver-setup.exe.minisig"
 
       - name: attach to the release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           files: |
             dist/termie-*-setup.exe
@@ -234,7 +234,7 @@ jobs:
           "$pack" offline "$installer" "$package" "$package.minisig" "dist/termie-$ver-linux-x86_64-offline-setup" --app termie
           chmod 755 dist/termie-*-setup
       - name: attach to the release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           files: |
             dist/termie-*-linux-x86_64.tar.gz
