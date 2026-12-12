@@ -2118,9 +2118,11 @@ mod tests {
         assert!(!t.grid.origin_mode);
         assert_eq!(t.grid.region_top, 0);
         assert_eq!(t.grid.region_bottom, 3);
-        for r in 0..4 {
-            for c in 0..10 {
-                assert_eq!(t.grid.lines[r][c].c, 'E', "row {r} col {c}");
+        assert_eq!(t.grid.lines.len(), 4);
+        for (r, line) in t.grid.lines.iter().enumerate() {
+            assert_eq!(line.len(), 10);
+            for (c, cell) in line.iter().enumerate() {
+                assert_eq!(cell.c, 'E', "row {r} col {c}");
             }
         }
         // ESC 8 alone must still be DECRC, not a stray alignment fill
