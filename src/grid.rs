@@ -3358,6 +3358,19 @@ mod tests {
     }
 
     #[test]
+    fn regex_finds_a_filename_wrapped_into_scrollback() {
+        let mut g = Grid::new(2, 8);
+        for c in "$ Build-42.rs!".chars() {
+            g.put_char(c);
+        }
+        g.carriage_return();
+        g.linefeed();
+        assert_eq!(g.scrollback.len(), 1);
+        let re = crate::regex::Regex::compile(r"[\w.-]+", true).expect("compile");
+        assert_eq!(g.search_regex(&re).hits, vec![hit(0, 2, 1, 5)]);
+    }
+
+    #[test]
     fn search_spans_cover_wide_cells() {
         let mut g = Grid::new(2, 8);
         for c in "a漢b".chars() {

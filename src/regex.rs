@@ -11,13 +11,45 @@ use std::collections::VecDeque;
 enum Inst {
     Char(char),
     Any,
-    Class { neg: bool, ranges: Vec<(char, char)> },
+    Class { neg: bool, items: Vec<ClassItem> },
     /// try `a` first (priority), then `b`
     Split(usize, usize),
     Jmp(usize),
     Start,
     End,
     Match,
+}
+
+// A shorthand can be negated independently of the surrounding class:
+// [^\W_] is a word character other than underscore.
+#[derive(Clone, Copy)]
+enum ClassItem {
+    Literal(char),
+    Range(char, char),
+    Digit { neg: bool },
+    Word { neg: bool },
+    Space { neg: bool },
+}
+
+impl ClassItem {
+    fn escape(c: char, case: bool) -> Self {
+        match c {
+            'd' | 'D' => Self::Digit { neg: c == 'D' },
+            'w' | 'W' => Self::Word { neg: c == 'W' },
+            's' | 'S' => Self::Space { neg: c == 'S' },
+            other => Self::Literal(norm(case, other)),
+        }
+    }
+
+    fn matches(self, c: char) -> bool {
+        match self {
+            Self::Literal(want) => c == want,
+            Self::Range(lo, hi) => (lo..=hi).contains(&c),
+            Self::Digit { neg } => c.is_ascii_digit() != neg,
+            Self::Word { neg } => (c.is_ascii_alphanumeric() || c == '_') != neg,
+            Self::Space { neg } => matches!(c, ' ' | '\t') != neg,
+        }
+    }
 }
 
 pub struct Regex {
@@ -155,6 +187,13 @@ impl Parser {
         }
     }
 
+    fn class_item(&mut self) -> Option<ClassItem> {
+        Some(match self.bump()? {
+            '\\' => ClassItem::escape(self.bump()?, self.case),
+            c => ClassItem::Literal(norm(self.case, c)),
+        })
+    }
+
     fn atom(&mut self) -> Option<()> {
         match self.bump()? {
             '(' => {
@@ -165,42 +204,36 @@ impl Parser {
             }
             '[' => {
                 let mut neg = false;
-                let mut ranges: Vec<(char, char)> = Vec::new();
+                let mut items = Vec::new();
                 if self.peek() == Some('^') {
                     self.bump();
                     neg = true;
                 }
                 loop {
-                    let c = self.bump()?;
-                    if c == ']' && !ranges.is_empty() {
+                    if self.peek() == Some(']') && !items.is_empty() {
+                        self.bump();
                         break;
                     }
-                    let lo = if c == '\\' { self.bump()? } else { c };
+                    let item = self.class_item()?;
                     if self.peek() == Some('-') && self.pat.get(self.pos + 1) != Some(&']') {
                         self.bump();
-                        let hi = self.bump()?;
-                        let hi = if hi == '\\' { self.bump()? } else { hi };
-                        ranges.push((norm(self.case, lo), norm(self.case, hi)));
+                        let (ClassItem::Literal(lo), ClassItem::Literal(hi)) = (item, self.class_item()?) else {
+                            return None; // a set cannot be a range endpoint
+                        };
+                        items.push(ClassItem::Range(lo, hi));
                     } else {
-                        ranges.push((norm(self.case, lo), norm(self.case, lo)));
+                        items.push(item);
                     }
                 }
-                self.prog.push(Inst::Class { neg, ranges });
+                self.prog.push(Inst::Class { neg, items });
             }
             '.' => self.prog.push(Inst::Any),
             '^' => self.prog.push(Inst::Start),
             '$' => self.prog.push(Inst::End),
             '\\' => {
-                let c = self.bump()?;
-                let class = |ranges: Vec<(char, char)>, neg: bool| Inst::Class { neg, ranges };
-                let inst = match c {
-                    'd' => class(vec![('0', '9')], false),
-                    'D' => class(vec![('0', '9')], true),
-                    'w' => class(vec![('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')], false),
-                    'W' => class(vec![('a', 'z'), ('A', 'Z'), ('0', '9'), ('_', '_')], true),
-                    's' => class(vec![(' ', ' '), ('\t', '\t')], false),
-                    'S' => class(vec![(' ', ' '), ('\t', '\t')], true),
-                    other => Inst::Char(norm(self.case, other)),
+                let inst = match ClassItem::escape(self.bump()?, self.case) {
+                    ClassItem::Literal(c) => Inst::Char(c),
+                    item => Inst::Class { neg: false, items: vec![item] },
                 };
                 self.prog.push(inst);
             }
@@ -235,10 +268,7 @@ impl Regex {
         match inst {
             Inst::Char(want) => f == *want,
             Inst::Any => true,
-            Inst::Class { neg, ranges } => {
-                let inside = ranges.iter().any(|&(lo, hi)| f >= lo && f <= hi);
-                inside != *neg
-            }
+            Inst::Class { neg, items } => items.iter().any(|item| item.matches(f)) != *neg,
             _ => false,
         }
     }
@@ -403,6 +433,26 @@ mod tests {
     }
 
     #[test]
+    fn shorthands_in_classes_match_the_same_sets_as_outside() {
+        let hay: Vec<char> = "Abé _93!\tz".chars().collect();
+        for case in [false, true] {
+            let find = |pat: &str| Regex::compile(pat, case).expect("compiles").find_all(&hay, &mut 1_000_000, usize::MAX);
+            for escape in [r"\d", r"\D", r"\w", r"\W", r"\s", r"\S"] {
+                assert_eq!(find(&format!("[{escape}]+")), find(&format!("{escape}+")), "{escape}");
+            }
+        }
+    }
+
+    #[test]
+    fn class_shorthands_combine_with_ranges_literals_and_negation() {
+        assert_eq!(all(r"[\w.-]+", "foo-1.rs!"), vec![(0, 8)]);
+        assert_eq!(all(r"[\dA-F]+", "1f G2"), vec![(0, 2), (4, 5)]);
+        assert_eq!(all(r"[^\W_]+", "_Hi-42!"), vec![(1, 3), (4, 6)]);
+        assert_eq!(all(r"[\S ]+", "a b\tc"), vec![(0, 3), (4, 5)]);
+        assert_eq!(all(r"[\\d]+", r"1\d2"), vec![(1, 3)]);
+    }
+
+    #[test]
     fn repeats_are_greedy_and_optional() {
         assert_eq!(all("ab*c", "ac abc abbbc"), vec![(0, 2), (3, 6), (7, 12)]);
         assert_eq!(all("ab?c", "ac abc"), vec![(0, 2), (3, 6)]);
@@ -460,7 +510,7 @@ mod tests {
 
     #[test]
     fn malformed_patterns_refuse_to_compile() {
-        for bad in ["", "(", "(ab", "a)", "[", "[]", "*a", "+", "a**"] {
+        for bad in ["", "(", "(ab", "a)", "[", "[]", "*a", "+", "a**", r"[\d-z]", r"[a-\w]"] {
             assert!(Regex::compile(bad, false).is_none(), "{bad:?} should not compile");
         }
     }
