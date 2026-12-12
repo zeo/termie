@@ -31,8 +31,9 @@ pub fn maybe_run() -> bool {
     println!("{:<42} {:>12} {:>14}", "bench", "ns/op", "throughput");
     println!("{}", "-".repeat(70));
 
+    edit_benches(&filter);
     prompt_benches(&filter);
-    if filter.as_deref().is_some_and(|f| f.starts_with("prompt")) {
+    if filter.as_deref().is_some_and(|f| f.starts_with("prompt") || f.starts_with("edit")) {
         return true;
     }
 
@@ -172,6 +173,32 @@ fn parser_benches(filter: &Option<String>) {
     bench("vte_parse_combining_stream", filter, Some(comb.len()), 3000, || {
         p.advance(&mut term, black_box(&comb));
     });
+}
+
+/// Repeat reversible mid-line edits against a populated row. The insert-mode
+/// and overwrite controls type the same text without explicit ICH/DCH.
+fn edit_benches(filter: &Option<String>) {
+    let cases: [(&str, &[u8]); 6] = [
+        ("edit_single", b"\x1b[19G\x1b[@X\x1b[19G\x1b[P"),
+        ("edit_indent", b"\r\x1b[4@\x1b[4P"),
+        ("edit_word", b"\x1b[19G\x1b[7@--stat \x1b[19G\x1b[7P"),
+        ("edit_option", b"\x1b[19G\x1b[24@--ignore-space-at-eol   \x1b[19G\x1b[24P"),
+        ("edit_irm", b"\x1b[19G\x1b[4h--stat \x1b[4l"),
+        ("edit_overwrite", b"\x1b[19G\x1b[4l--stat \x1b[4l"),
+    ];
+    for (name, data) in cases {
+        if filter.as_ref().is_some_and(|f| !name.contains(f)) {
+            continue;
+        }
+        let mut term = Terminal::new(40, 120);
+        let mut parser = vte::Parser::new();
+        let mut scanner = ApcScanner::default();
+        parser.advance(&mut term, b"~/work $ git diff --cached -- src/features/device/config.toml\r");
+        bench(name, filter, Some(data.len()), 16_384, || {
+            let (pass, _) = scanner.feed(black_box(data));
+            parser.advance(&mut term, pass);
+        });
+    }
 }
 
 /// A full default scrollback with shell integration. This is data for the

@@ -1940,26 +1940,39 @@ impl Grid {
 
     /// insert n blank chars at cursor, shifting the rest of the line right (ICH)
     pub fn insert_chars(&mut self, n: usize) {
-        let row = self.cursor.row;
         let col = self.cursor.col;
-        let blank = self.blank_cell();
         let n = n.min(self.cols - col);
-        for _ in 0..n {
-            self.lines[row].insert(col, blank);
-            self.lines[row].truncate(self.cols);
+        if n == 0 {
+            return;
         }
+        let blank = self.blank_cell();
+        let line = &mut self.lines[self.cursor.row].cells;
+        // Don't grow a fixed-width row just to truncate it. A recycled alt
+        // row can still have its pre-resize width: in that case preserve
+        // the length that n inserts clipped to the current margin would give.
+        if line.len() != self.cols {
+            line.resize((line.len() + n).min(self.cols), blank);
+        }
+        let tail = &mut line[col..];
+        let keep = tail.len() - n;
+        tail.copy_within(..keep, n);
+        tail[..n].fill(blank);
     }
 
     /// delete n chars at cursor, shifting the rest of the line left (DCH)
     pub fn delete_chars(&mut self, n: usize) {
-        let row = self.cursor.row;
         let col = self.cursor.col;
-        let blank = self.blank_cell();
         let n = n.min(self.cols - col);
-        for _ in 0..n {
-            self.lines[row].remove(col);
-            self.lines[row].push(blank);
+        if n == 0 {
+            return;
         }
+        let blank = self.blank_cell();
+        let tail = &mut self.lines[self.cursor.row][col..];
+        // DCH leaves the row length unchanged, even for recycled rows.
+        let n = n.min(tail.len());
+        let keep = tail.len() - n;
+        tail.copy_within(n.., 0);
+        tail[keep..].fill(blank);
     }
 
     /// erase n chars from the cursor in place (ECH); fills with the current
@@ -2401,6 +2414,94 @@ mod tests {
         assert_eq!(g.virtual_placement(0), Some((7, 9)), "updates pass the cap");
         g.remove_virtual_placement(0);
         assert_eq!(g.virtual_placement(0), None);
+    }
+
+    #[test]
+    fn ich_dch_shift_whole_cells_without_growing_the_row() {
+        let mut g = Grid::new(2, 10);
+        g.cursor.attrs.set_bold(true);
+        g.set_link(Some("https://example.com"));
+        for c in "a界e\u{301}\u{10EEEE}\u{305}12345".chars() {
+            g.put_char(c);
+        }
+        let original = g.lines[0].cells.clone();
+        let capacity = g.lines[0].capacity();
+        assert_eq!(original[2].c, '\0');
+        assert_ne!(original[3].cluster, 0);
+        assert_eq!(original[4].c, crate::image::PLACEHOLDER);
+        g.cursor.fg = Color::Indexed(3);
+        g.cursor.bg = Color::Indexed(4);
+        let blank = Cell { fg: g.cursor.fg, bg: g.cursor.bg, ..Cell::default() };
+        // Include edits through wide pairs and clipping at the right margin.
+        for col in 0..g.cols {
+            g.goto(0, col);
+            for n in 0..=g.cols + 1 {
+                for insert in [true, false] {
+                    g.lines[0].copy_from_slice(&original);
+                    let mut expected = original.clone();
+                    for _ in 0..n.min(g.cols - col) {
+                        if insert {
+                            expected.insert(col, blank);
+                            expected.pop();
+                        } else {
+                            expected.remove(col);
+                            expected.push(blank);
+                        }
+                    }
+                    if insert {
+                        g.insert_chars(n);
+                    } else {
+                        g.delete_chars(n);
+                    }
+                    assert_eq!(g.lines[0].cells, expected);
+                    assert_eq!(g.lines[0].capacity(), capacity);
+                    assert_eq!((g.cursor.row, g.cursor.col), (0, col));
+                }
+            }
+        }
+        g.scroll_up(1);
+        assert_eq!(g.scrollback[0].capacity(), capacity);
+    }
+
+    #[test]
+    fn ich_dch_clip_recycled_rows_at_the_current_margin() {
+        // An alt-screen row reused after resize may be shorter or longer.
+        let mut g = Grid::new(1, 6);
+        for width in [4, 8] {
+            for insert in [true, false] {
+                g.lines[0] = blank_line(width);
+                g.lines[0].last_mut().unwrap().c = 'x';
+                g.goto(0, 3);
+                if insert {
+                    g.insert_chars(2);
+                    assert_eq!(g.lines[0].len(), 6);
+                    assert_eq!(g.lines[0][5].c, if width == 4 { 'x' } else { ' ' });
+                } else {
+                    g.delete_chars(5);
+                    assert_eq!(g.lines[0].len(), width);
+                    if width == 8 {
+                        assert_eq!(g.lines[0][4].c, 'x');
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ich_dch_at_the_margin_preserve_deferred_wrap_and_image_anchors() {
+        let mut g = Grid::new(1, 1);
+        g.place_image(7, 1, 1, 0);
+        g.put_char('x');
+        g.insert_chars(3);
+        g.delete_chars(2);
+        assert_eq!(g.lines[0][0], Cell::default());
+        assert!(g.cursor.wrap_pending);
+        assert!(g.scrollback.is_empty());
+        g.put_char('y');
+        assert!(g.scrollback[0].wrapped);
+        assert_eq!(g.lines[0][0].c, 'y');
+        let p = g.placements[0];
+        assert_eq!((p.image_id, p.abs_line, p.col), (7, 0, 0));
     }
 
     #[test]
