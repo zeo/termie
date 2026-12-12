@@ -284,9 +284,9 @@ pub struct Grid {
     /// bumped whenever reflow re-bases the absolute line-id space, so anything
     /// anchored to it (the app's selection) knows its coordinates went stale
     pub reflow_gen: u32,
-    /// absolute line indices of OSC 133 prompt starts, ascending; pruned as
-    /// history is evicted
-    prompts: Vec<PromptMark>,
+    /// absolute prompt starts, strictly ascending. evict from the front
+    /// without moving the rest of the history on every scroll.
+    prompts: VecDeque<PromptMark>,
     /// horizontal tab stops, one flag per column (HTS/TBC); defaults every 8
     tab_stops: Vec<bool>,
     /// OSC 8 hyperlink targets; a cell's link id indexes here, 0 = none and
@@ -457,7 +457,7 @@ impl Grid {
             view_offset: 0,
             total_scrolled: 0,
             reflow_gen: 0,
-            prompts: Vec::new(),
+            prompts: VecDeque::new(),
             tab_stops: default_tab_stops(cols),
         }
     }
@@ -1359,8 +1359,8 @@ impl Grid {
                 ..m
             })
         }) {
-            if self.prompts.last().map(|p| p.line) != Some(m.line) {
-                self.prompts.push(m);
+            if self.prompts.back().map(|p| p.line) != Some(m.line) {
+                self.prompts.push_back(m);
             }
         }
         // placements were remapped alongside the prompts; drop only the ones
@@ -1400,8 +1400,8 @@ impl Grid {
 
     fn prune_prompts(&mut self) {
         let base = self.prompt_base();
-        if self.prompts.first().is_some_and(|m| m.line < base) {
-            self.prompts.retain(|m| m.line >= base);
+        while self.prompts.front().is_some_and(|m| m.line < base) {
+            self.prompts.pop_front();
         }
     }
 
@@ -1410,16 +1410,16 @@ impl Grid {
     /// (e.g. a screen clear) has invalidated
     pub fn mark_prompt(&mut self) {
         let abs = self.total_scrolled + self.cursor.row as u64;
-        while self.prompts.last().is_some_and(|m| m.line >= abs) {
-            self.prompts.pop();
+        while self.prompts.back().is_some_and(|m| m.line >= abs) {
+            self.prompts.pop_back();
         }
-        self.prompts.push(PromptMark { line: abs, ..Default::default() });
+        self.prompts.push_back(PromptMark { line: abs, ..Default::default() });
     }
 
     /// the typed command starts here (OSC 133 ;B)
     pub fn mark_input(&mut self) {
         let at = (self.total_scrolled + self.cursor.row as u64, self.cursor.col);
-        if let Some(m) = self.prompts.last_mut().filter(|m| m.line <= at.0) {
+        if let Some(m) = self.prompts.back_mut().filter(|m| m.line <= at.0) {
             m.input = Some(at);
         }
     }
@@ -1428,7 +1428,7 @@ impl Grid {
     pub fn mark_output(&mut self) {
         let at = self.total_scrolled + self.cursor.row as u64;
         let col = self.cursor.col;
-        if let Some(m) = self.prompts.last_mut().filter(|m| m.line <= at) {
+        if let Some(m) = self.prompts.back_mut().filter(|m| m.line <= at) {
             m.output = Some(at);
             // a shell that sends B together with C (fish) never said where the
             // typed command began; the prompt text must not pass for it
@@ -1509,7 +1509,7 @@ impl Grid {
     /// stamp the newest prompt mark with its command's exit code (OSC 133 ;D)
     pub fn set_last_prompt_exit(&mut self, code: Option<i32>) {
         if code.is_some()
-            && let Some(m) = self.prompts.last_mut()
+            && let Some(m) = self.prompts.back_mut()
         {
             m.exit = code;
         }
@@ -1540,13 +1540,24 @@ impl Grid {
         // reference the viewport center, where scroll_to_global parks the focused
         // prompt — stepping off the top would re-select the same mark
         let cur_abs = base + top_g + (self.rows / 2) as u64;
-        let target = if forward {
-            self.prompts.iter().map(|m| m.line).find(|&p| p > cur_abs)
+        // skip a mark exactly at the viewport center in either direction
+        let target = if self.prompts.len() <= 64 {
+            // Short histories fit in a few KiB and are faster to scan.
+            if forward {
+                self.prompts.iter().find(|m| m.line > cur_abs)
+            } else {
+                self.prompts.iter().rev().find(|m| m.line < cur_abs)
+            }
+        } else if forward {
+            self.prompts.get(self.prompts.partition_point(|m| m.line <= cur_abs))
         } else {
-            self.prompts.iter().map(|m| m.line).rev().find(|&p| p < cur_abs)
+            self.prompts
+                .partition_point(|m| m.line < cur_abs)
+                .checked_sub(1)
+                .and_then(|i| self.prompts.get(i))
         };
-        if let Some(abs) = target {
-            let g = abs.saturating_sub(base) as usize;
+        if let Some(mark) = target {
+            let g = mark.line.saturating_sub(base) as usize;
             self.scroll_to_global(g);
             true
         } else {
@@ -2932,6 +2943,47 @@ mod tests {
         assert_eq!(g.selected_text((0, 2), (2, 1), true), "bc\nfg\njk");
         // stream mode over the same endpoints runs through line ends instead
         assert_eq!(g.selected_text((0, 1), (2, 2), false), "bcd\nefgh\nijk");
+    }
+
+    #[test]
+    fn prompt_history_survives_eviction_jumps_and_redraw() {
+        let mut g = Grid::new(5, 16);
+        g.set_scrollback_limit(185);
+        // Keep enough marks for a long history, then wrap the ring repeatedly.
+        for i in 0..1110 {
+            if i % 2 == 0 {
+                g.mark_prompt();
+                g.set_last_prompt_exit(Some(i));
+            }
+            g.put_char('x');
+            g.carriage_return();
+            g.linefeed();
+        }
+        let base = g.abs_base();
+        let expected: Vec<_> = (base..1110)
+            .filter(|i| i % 2 == 0)
+            .map(|i| ((i - base) as usize, Some(i as i32)))
+            .collect();
+        assert_eq!(g.prompt_rows().collect::<Vec<_>>(), expected);
+        // Never reselect the centered prompt. Also check a row between marks.
+        for (center, forward, target) in [(1000, true, 1002), (1000, false, 998),
+                                          (1001, true, 1002), (1001, false, 1000)] {
+            g.scroll_to_abs(center);
+            assert!(g.jump_prompt(forward));
+            assert_eq!(g.viewport_to_abs(2), target);
+        }
+        g.goto(1, 0); // absolute row 1107, just before the last prompt
+        g.add_mark();
+        g.add_mark();
+        assert_eq!(g.command_blocks().count(), expected.len() + 1);
+        g.mark_prompt();
+        g.set_last_prompt_exit(Some(17));
+        g.set_scrollback_limit(6);
+        let lines: Vec<_> = g.command_blocks().map(|b| b.mark.line).collect();
+        assert_eq!(lines, [1100, 1102, 1104, 1106, 1107]);
+        g.clear_scrollback();
+        g.resize(5, 8);
+        assert_eq!(g.prompt_rows().collect::<Vec<_>>(), [(0, Some(1106)), (1, Some(17))]);
     }
 
     #[test]

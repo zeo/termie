@@ -2252,6 +2252,25 @@ mod tests {
     }
 
     #[test]
+    fn alternate_screen_and_reset_keep_prompt_history_separate() {
+        let mut t = Terminal::new(4, 20);
+        t.grid.set_scrollback_limit(4);
+        for _ in 0..32 {
+            feed(&mut t, b"\x1b]133;A\x07> \x1b]133;B\x07cmd\r\n\x1b]133;C\x07out\r\n\x1b]133;D;1\x07");
+        }
+        let before: Vec<_> = t.grid.command_blocks().collect();
+        assert!(!before.is_empty());
+        feed(&mut t, b"\x1b[?1049h\x1b]133;A\x07in alt\x1b]133;B\x07");
+        assert!(t.using_alt);
+        assert_eq!(t.grid.prompt_rows().count(), 0);
+        feed(&mut t, b"\x1b[?1049l");
+        assert_eq!(t.grid.command_blocks().collect::<Vec<_>>(), before);
+        feed(&mut t, b"\x1bc");
+        assert_eq!(t.grid.command_blocks().count(), 0);
+        assert!(!t.grid.jump_prompt(false));
+    }
+
+    #[test]
     fn osc133_marks_command_blocks_that_survive_a_rewrap() {
         let mut t = Terminal::new(8, 20);
         feed(&mut t, b"\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\echo hi there\r\n\x1b]133;C\x1b\\hi\r\nthere\r\n\r\n");

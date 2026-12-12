@@ -31,6 +31,11 @@ pub fn maybe_run() -> bool {
     println!("{:<42} {:>12} {:>14}", "bench", "ns/op", "throughput");
     println!("{}", "-".repeat(70));
 
+    prompt_benches(&filter);
+    if filter.as_deref().is_some_and(|f| f.starts_with("prompt")) {
+        return true;
+    }
+
     scanner_benches(&filter);
     parser_benches(&filter);
     grid_benches(&filter);
@@ -167,6 +172,44 @@ fn parser_benches(filter: &Option<String>) {
     bench("vte_parse_combining_stream", filter, Some(comb.len()), 3000, || {
         p.advance(&mut term, black_box(&comb));
     });
+}
+
+/// A full default scrollback with shell integration. This is data for the
+/// normal APC and VTE path, not a command to execute.
+fn prompt_benches(filter: &Option<String>) {
+    const STREAM: &str = "prompt_osc133_full_history";
+    const JUMP: &str = "prompt_jump_mid_history";
+    const DRAW: &str = "prompt_draw_full_history";
+    let wanted = |name: &str| filter.as_ref().is_none_or(|f| name.contains(f));
+    if ![STREAM, JUMP, DRAW].into_iter().any(wanted) {
+        return;
+    }
+    const CMD: &[u8] = b"\x1b]133;A\x07\x1b[32m~/work\x1b[0m $ \x1b]133;B\x07git status --short\r\n\x1b]133;C\x07 M src/main.rs\r\n\x1b]133;D;0\x07";
+    let mut term = Terminal::new(40, 120);
+    let mut parser = vte::Parser::new();
+    let mut scanner = ApcScanner::default();
+    let mut pump = |term: &mut Terminal| {
+        let (pass, _) = scanner.feed(black_box(CMD));
+        parser.advance(term, pass);
+    };
+    for _ in 0..5100 {
+        pump(&mut term);
+    }
+    bench(STREAM, filter, Some(CMD.len()), 8192, || {
+        pump(&mut term);
+    });
+    term.grid.scroll_to_global(term.grid.total_lines() / 2);
+    let mut forward = false;
+    bench(JUMP, filter, None, 65_536, || {
+        forward = !forward;
+        black_box(term.grid.jump_prompt(forward));
+    });
+    if wanted(DRAW) {
+        let mut atlas = GlyphAtlas::new(16.0, 13.0, 2.0, None, 1.32);
+        atlas.prewarm_ascii();
+        let (d, n) = best_render(&mut atlas, &term, 800);
+        report_render(DRAW, filter, d, 800, n);
+    }
 }
 
 fn grid_benches(filter: &Option<String>) {
