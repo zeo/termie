@@ -3229,11 +3229,12 @@ impl Renderer {
         }
         let dim = self.atlas.dim;
         // upload only the row band that changed; a freshly repacked atlas has no
-        // band and uploads in full. width is the full atlas width (R8, so
+        // band and uploads all backed rows. width is the full atlas width (R8, so
         // bytes_per_row == dim, already 256-aligned for dim=1024)
         if self.atlas.dirty {
-            let (y0, y1) = self.atlas.dirty_y.unwrap_or((0, dim));
-            let (y0, y1) = (y0.min(dim), y1.min(dim));
+            let rows = self.atlas.data.len() as u32 / dim;
+            let (y0, y1) = self.atlas.dirty_y.unwrap_or((0, rows));
+            let (y0, y1) = (y0.min(rows), y1.min(rows));
             if y1 > y0 {
                 let off = (y0 * dim) as usize;
                 let end = (y1 * dim) as usize;
@@ -3261,10 +3262,11 @@ impl Renderer {
             self.atlas.dirty_y = None;
         }
         // the color (emoji) atlas uploads independently; RGBA so bytes_per_row
-        // is dim*4 (16384 for dim=1024, still 256-aligned)
+        // is dim*4 (4096 for dim=1024, still 256-aligned)
         if self.atlas.color_dirty {
-            let (y0, y1) = self.atlas.color_dirty_y.unwrap_or((0, dim));
-            let (y0, y1) = (y0.min(dim), y1.min(dim));
+            let rows = self.atlas.color_data.len() as u32 / (dim * 4);
+            let (y0, y1) = self.atlas.color_dirty_y.unwrap_or((0, rows));
+            let (y0, y1) = (y0.min(rows), y1.min(rows));
             if y1 > y0 {
                 let off = (y0 * dim * 4) as usize;
                 let end = (y1 * dim * 4) as usize;
@@ -3288,8 +3290,7 @@ impl Renderer {
                     },
                 );
             }
-            self.atlas.color_dirty = false;
-            self.atlas.color_dirty_y = None;
+            self.atlas.finish_color_upload();
         }
     }
 
@@ -7835,6 +7836,37 @@ mod gpu_tests {
     // (validation tests skip rather than fail)
     fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
         super::test_device()
+    }
+
+    #[test]
+    fn sparse_atlas_uploads_survive_repack_and_reupload() {
+        let Some((mut r, _guard)) = super::headless_for_tests(160, 96, 1.0) else {
+            return;
+        };
+        r.settle_reveal();
+        r.set_cursor_blink(false);
+        r.prewarm_glyphs();
+        let plain = r.render_rgba(&[], false, false, true).unwrap();
+        assert!(r.atlas.color_data.is_empty());
+        r.set_background_image(Some((vec![191; 4 * 8 * 8], 8, 8)), 1.0);
+        let color = r.render_rgba(&[], false, false, true).unwrap();
+        assert!(plain != color);
+        r.atlas.color_dirty = true;
+        r.atlas.color_dirty_y = None;
+        assert!(r.render_rgba(&[], false, false, true).unwrap() == color);
+
+        // A 1024-wide image plus padding forces a grow. The full-upload
+        // path must now work with a replacement texture and no mono rows.
+        r.set_background_image(Some((vec![191; 4 * 1024 * 8], 1024, 8)), 1.0);
+        let grown = r.render_rgba(&[], false, false, true).unwrap();
+        assert!(grown != plain);
+        let center = (48 * 160 + 80) * 4;
+        assert_eq!(&grown[center..center + 4], &color[center..center + 4]);
+        assert_eq!(r.atlas_gpu_dim, 2048);
+        r.set_background_image(None, 1.0);
+        r.set_content_pt(15.0);
+        assert!(r.render_rgba(&[], false, false, true).unwrap() == plain);
+        assert_eq!(r.atlas.color_data.capacity(), 0);
     }
 
     // validate shader.wgsl through naga's front-end without a window — catches

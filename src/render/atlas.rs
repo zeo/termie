@@ -142,14 +142,15 @@ pub struct GlyphAtlas {
     /// the bundled default content family, used when no override is present
     default_family: &'static str,
 
+    /// Only the populated prefix of rows is backed on the CPU. The texture and
+    /// normalized glyph coordinates still use the full square dimension.
     pub data: Vec<u8>,
     pub dim: u32,
     pub dirty: bool,
     /// row band [y0, y1) needing GPU re-upload; None while dirty means upload
-    /// the whole texture (used after a full repack/reconfigure)
+    /// all backed rows (used after a full repack/reconfigure)
     pub dirty_y: Option<(u32, u32)>,
-    /// parallel RGBA atlas for color glyphs, with the same dimensions as `data`
-    /// and its own shelf coordinates
+    /// Independent RGBA shelf, empty until a color glyph or image is packed.
     pub color_data: Vec<u8>,
     pub color_dirty: bool,
     pub color_dirty_y: Option<(u32, u32)>,
@@ -226,11 +227,11 @@ impl GlyphAtlas {
             label_small: sized_metrics(chrome_pt - 1.0, scale, sans, true),
             advances: [[0.0; ADVANCE_N]; 2],
             default_family: maple,
-            data: vec![0u8; 0],
+            data: Vec::new(),
             dim: 1024,
             dirty: true,
             dirty_y: None,
-            color_data: vec![0u8; 0],
+            color_data: Vec::new(),
             color_dirty: false,
             color_dirty_y: None,
             mono_shelf: Shelf::new(),
@@ -244,8 +245,6 @@ impl GlyphAtlas {
             image_cache: FxHashMap::default(),
             image_repacked_this_frame: false,
         };
-        atlas.data = vec![0u8; (atlas.dim * atlas.dim) as usize];
-        atlas.color_data = vec![0u8; (atlas.dim * atlas.dim * 4) as usize];
 
         atlas.measure_all();
         atlas
@@ -445,18 +444,16 @@ impl GlyphAtlas {
         }
     }
 
-    /// reset the shelf packing + glyph cache and clear the cpu atlas buffers,
-    /// reallocating them when `dim` changes (the grow path); flags a full
-    /// re-upload. shared by reconfigure (same dim) and the 1024 -> 2048 grow
+    /// Reuse the populated rows on a same-size repack so a full upload also
+    /// clears old pixels. A dimension change replaces both GPU textures.
     fn repack_at(&mut self, dim: u32) {
-        if dim != self.dim || self.data.len() != (dim * dim) as usize {
-            self.data = vec![0u8; (dim * dim) as usize];
-            self.color_data = vec![0u8; (dim * dim * 4) as usize];
+        if dim != self.dim {
+            self.data = Vec::new();
+            self.color_data = Vec::new();
             self.dim = dim;
         } else {
-            // same dim: zero in place (avoids a ~5MB realloc on a font/size change)
-            self.data.iter_mut().for_each(|b| *b = 0);
-            self.color_data.iter_mut().for_each(|b| *b = 0);
+            self.data.fill(0);
+            self.color_data.fill(0);
         }
         self.cache.clear();
         self.icon_cache.clear();
@@ -1157,6 +1154,16 @@ impl GlyphAtlas {
         })
     }
 
+    /// Repacking keeps old rows long enough to clear the GPU texture. Once
+    /// that upload is queued, an unused color shelf needs no backing at all.
+    pub fn finish_color_upload(&mut self) {
+        self.color_dirty = false;
+        self.color_dirty_y = None;
+        if self.color_shelf == Shelf::new() {
+            self.color_data = Vec::new();
+        }
+    }
+
     /// extend the color atlas's pending-upload band, mirroring mark_dirty_rows
     fn mark_color_dirty(&mut self, y0: u32, y1: u32) {
         if !(self.color_dirty && self.color_dirty_y.is_none()) {
@@ -1205,11 +1212,24 @@ impl GlyphAtlas {
     }
 
     fn alloc_mono(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
-        self.mono_shelf.alloc(self.dim, w, h)
+        let pos = self.mono_shelf.alloc(self.dim, w, h)?;
+        // Amortize growth without exceeding the full atlas: the shelf
+        // checks the padded bounds and both dimensions are powers of two.
+        let rows = pos.1 + h + PAD;
+        if rows * self.dim > self.data.len() as u32 {
+            self.data.resize((rows.next_power_of_two() * self.dim) as usize, 0);
+        }
+        Some(pos)
     }
 
     fn alloc_color(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
-        self.color_shelf.alloc(self.dim, w, h)
+        let pos = self.color_shelf.alloc(self.dim, w, h)?;
+        // Skip the 4-16 MiB mirror for text-only windows. Once needed,
+        // allocate it in one step: growing it row by row stalls large images.
+        if self.color_data.is_empty() {
+            self.color_data = vec![0; (self.dim * self.dim * 4) as usize];
+        }
+        Some(pos)
     }
 }
 
@@ -1450,11 +1470,54 @@ mod tests {
             for gx in 0..g.width as usize {
                 let p = (ay + gy) * dim + ax + gx;
                 color_alpha += atlas.color_data[p * 4 + 3] as u32;
-                alpha_cov += atlas.data[p] as u32;
+                alpha_cov += atlas.data.get(p).copied().unwrap_or(0) as u32;
             }
         }
         assert!(color_alpha > 0, "color glyph must have non-zero rgba in the color atlas");
         assert_eq!(alpha_cov, 0, "color glyph must not also be stored in the alpha atlas");
+    }
+
+    #[test]
+    fn text_only_atlas_needs_no_color_mirror() {
+        let mut atlas = GlyphAtlas::new(16.0, 13.0, 1.0, None, 1.32);
+        assert!(atlas.data.is_empty() && atlas.color_data.is_empty());
+        atlas.prewarm_ascii();
+        assert!(!atlas.data.is_empty() && atlas.data.len() < (atlas.dim * atlas.dim) as usize);
+        assert!(atlas.color_data.is_empty());
+        assert!(atlas.alloc_color(atlas.dim, 20).is_none());
+        assert!(atlas.color_data.is_empty(), "a failed allocation needs no pixels");
+
+        let row = atlas.dim as usize * 4;
+        let rgba = [1, 2, 3, 255];
+        assert!(atlas.get_image(1, &rgba, 1, 1).is_some());
+        assert_eq!(atlas.color_data.len(), row * atlas.dim as usize);
+        let offset = row + 4;
+        assert_eq!(&atlas.color_data[offset..offset + 4], &rgba);
+
+        let len = atlas.color_data.len();
+        atlas.repack_at(atlas.dim);
+        assert_eq!(atlas.color_data.len(), len);
+        assert!(atlas.color_data.iter().all(|&b| b == 0));
+        assert!(atlas.color_dirty && atlas.color_dirty_y.is_none());
+        atlas.finish_color_upload();
+        assert_eq!(atlas.color_data.capacity(), 0);
+        assert!(atlas.get_image(1, &rgba, 1, 1).is_some());
+        assert_eq!(&atlas.color_data[offset..offset + 4], &rgba);
+        atlas.finish_color_upload();
+        assert_eq!(&atlas.color_data[offset..offset + 4], &rgba);
+    }
+
+    #[test]
+    fn growing_mono_rows_preserves_pixels_and_zeroes_padding() {
+        let mut atlas = GlyphAtlas::new(16.0, 13.0, 1.0, None, 1.32);
+        assert_eq!(atlas.alloc_mono(1, 1), Some((PAD, PAD)));
+        let offset = atlas.dim as usize + 1;
+        atlas.data[offset] = 123;
+        let before = atlas.data.len();
+        assert!(atlas.alloc_mono(1, 300).is_some());
+        assert!(atlas.data.len() > before);
+        assert_eq!(atlas.data[offset], 123);
+        assert!(atlas.data[before..].iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -1490,9 +1553,8 @@ mod tests {
         );
     }
 
-    // growing the atlas must REALLOCATE the cpu buffers, not just zero them:
-    // rasterize copies rows at a dim stride, so a stale 1024-sized buffer would
-    // index out of bounds the moment dim bumps to 2048
+    // A grow drops the old stride. New allocations must cover a full-width
+    // or full-height glyph without carrying stale pixels from the smaller atlas.
     #[test]
     fn oversized_image_grows_the_atlas() {
         let mut atlas = GlyphAtlas::new(16.0, 13.0, 1.0, None, 1.32);
@@ -1537,11 +1599,15 @@ mod tests {
         assert!(atlas.alloc_color(30, 40).is_some());
         atlas.repack_at(2048);
         assert_eq!(atlas.dim, 2048);
-        assert_eq!(atlas.data.len(), 2048 * 2048);
-        assert_eq!(atlas.color_data.len(), 2048 * 2048 * 4);
+        assert!(atlas.data.is_empty() && atlas.color_data.is_empty());
         assert_eq!(atlas.mono_shelf, Shelf::new());
         assert_eq!(atlas.color_shelf, Shelf::new());
         assert!(atlas.dirty && atlas.dirty_y.is_none(), "grow must flag a full re-upload");
+        let side = atlas.dim - 2 * PAD;
+        assert!(atlas.alloc_mono(side, side).is_some());
+        assert!(atlas.alloc_color(side, side).is_some());
+        assert_eq!(atlas.data.len(), 2048 * 2048);
+        assert_eq!(atlas.color_data.len(), 2048 * 2048 * 4);
     }
 
     // exhausting the 1024 shelf must grow to 2048 and keep returning real glyphs
