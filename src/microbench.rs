@@ -175,10 +175,12 @@ fn parser_benches(filter: &Option<String>) {
     });
 }
 
-/// Repeat reversible mid-line edits against a populated row. The insert-mode
-/// and overwrite controls type the same text without explicit ICH/DCH.
+/// Repeat reversible character and line edits. The insert-mode and
+/// overwrite controls type the same text without explicit ICH/DCH.
 fn edit_benches(filter: &Option<String>) {
-    let cases: [(&str, &[u8]); 6] = [
+    let cases: [(&str, &[u8]); 8] = [
+        ("edit_line_single", b"\x1b[L    let idx = 0;\r\x1b[M"),
+        ("edit_line_block", b"\x1b[4L    let idx = 0;\r\n    let n = 1;\r\n    let x = true;\r\n    work(x);\x1b[H\x1b[4M"),
         ("edit_single", b"\x1b[19G\x1b[@X\x1b[19G\x1b[P"),
         ("edit_indent", b"\r\x1b[4@\x1b[4P"),
         ("edit_word", b"\x1b[19G\x1b[7@--stat \x1b[19G\x1b[7P"),

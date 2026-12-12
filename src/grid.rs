@@ -316,6 +316,20 @@ fn blank_line(cols: usize) -> Line {
     }
 }
 
+/// Reset the lines opened by IL/DL without keeping stale or oversized
+/// buffers from an earlier width. Unlike a character erase, both operations
+/// use default cells regardless of the active pen.
+fn blank_rows(lines: &mut [Line], cols: usize) {
+    for line in lines {
+        if line.len() == cols && line.capacity() == cols {
+            line.cells.fill(Cell::default());
+            line.wrapped = false;
+        } else {
+            *line = blank_line(cols);
+        }
+    }
+}
+
 fn default_tab_stops(cols: usize) -> Vec<bool> {
     (0..cols).map(|c| c % 8 == 0).collect()
 }
@@ -1993,11 +2007,10 @@ impl Grid {
         if row < self.region_top || row > self.region_bottom {
             return;
         }
-        let n = n.min(self.region_bottom - row + 1);
-        for _ in 0..n {
-            self.lines.remove(self.region_bottom);
-            self.lines.insert(row, blank_line(self.cols));
-        }
+        let region = &mut self.lines[row..=self.region_bottom];
+        let n = n.min(region.len());
+        region.rotate_right(n);
+        blank_rows(&mut region[..n], self.cols);
     }
 
     /// delete n lines at cursor row within the region (DL)
@@ -2006,11 +2019,11 @@ impl Grid {
         if row < self.region_top || row > self.region_bottom {
             return;
         }
-        let n = n.min(self.region_bottom - row + 1);
-        for _ in 0..n {
-            self.lines.remove(row);
-            self.lines.insert(self.region_bottom, blank_line(self.cols));
-        }
+        let region = &mut self.lines[row..=self.region_bottom];
+        let n = n.min(region.len());
+        region.rotate_left(n);
+        let start = region.len() - n;
+        blank_rows(&mut region[start..], self.cols);
     }
 
     fn blank_cell(&self) -> Cell {
@@ -2360,6 +2373,62 @@ mod tests {
         assert_eq!(g.lines[1].cells.as_ptr(), allocation);
         assert!(g.lines[1].iter().all(|cell| *cell == Cell::default()));
         assert!(!g.lines[1].wrapped);
+    }
+
+    #[test]
+    fn il_dl_shift_only_the_active_tail_and_reuse_row_buffers() {
+        let mut g = Grid::new(6, 8);
+        g.cursor.bg = Color::Indexed(4);
+        g.cursor.attrs.set_bold(true);
+        g.set_link(Some("https://example.com"));
+        for row in 0..g.rows {
+            g.goto(row, 0);
+            g.put_char((b'a' + row as u8) as char);
+            g.put_char('界');
+            g.lines[row].wrapped = true;
+        }
+        let original = g.lines.clone();
+        g.set_scroll_region(1, 4);
+        g.place_image_at(7, 3, 0, 1, 1, 0);
+        for row in 0..g.rows {
+            g.goto(row, 2);
+            for n in [0, 1, 2, 6] {
+                for insert in [true, false] {
+                    g.lines.clone_from(&original);
+                    let buffers: Vec<_> = g.lines.iter().map(|l| l.as_ptr()).collect();
+                    let mut expected = original.clone();
+                    if (1..=4).contains(&row) {
+                        for _ in 0..n.min(5 - row) {
+                            let (from, to) = if insert { (4, row) } else { (row, 4) };
+                            expected.remove(from);
+                            expected.insert(to, blank_line(g.cols));
+                        }
+                    }
+                    if insert {
+                        g.insert_lines(n);
+                    } else {
+                        g.delete_lines(n);
+                    }
+                    assert_eq!(g.lines, expected);
+                    assert!(g.lines.iter().all(|l| buffers.contains(&l.as_ptr())));
+                    assert_eq!((g.cursor.row, g.cursor.col), (row, 2));
+                    assert!(g.scrollback.is_empty());
+                    assert_eq!(g.placements[0].abs_line, 3);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn il_dl_replace_stale_or_oversized_row_buffers() {
+        let mut g = Grid::new(2, 8);
+        g.lines[1] = blank_line(4);
+        g.insert_lines(1);
+        assert_eq!(g.lines[0], blank_line(8));
+        g.lines[0].reserve(8);
+        g.delete_lines(1);
+        assert_eq!(g.lines[1], blank_line(8));
+        assert_eq!(g.lines[1].capacity(), 8);
     }
 
     #[test]
