@@ -7837,14 +7837,16 @@ impl App {
             PaletteAction::CopyCommandOutput | PaletteAction::SelectCommandOutput => {
                 let found = self.focused_grid().and_then(|g| {
                     let span = g.output_span(&g.focused_block()?)?;
-                    Some((span, g.selected_text(span.0, span.1, false), g.reflow_gen))
+                    Some((span, g))
                 });
                 match (found, self.active_focused_id()) {
-                    (Some(((start, end), text, reflow_gen)), Some(pane)) => {
+                    (Some(((start, end), grid)), Some(pane)) => {
                         if a == PaletteAction::CopyCommandOutput {
+                            let text = grid.selected_text(start, end, false);
                             win::clipboard_set(&text);
                             self.show_notice(&format!("copied {} lines of output", text.lines().count()));
                         } else {
+                            let reflow_gen = grid.reflow_gen;
                             self.selection = Some(Sel { pane, start, end, block: false, reflow_gen });
                             if let Some(g) = self.focused_grid_mut() {
                                 g.scroll_to_abs(start.0);
