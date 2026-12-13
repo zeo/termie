@@ -1060,19 +1060,24 @@ impl Grid {
     /// user highlighted no matter how the view scrolled since; lines evicted
     /// between mouse-down and copy are skipped
     pub fn selected_text(&self, start: (u64, usize), end: (u64, usize), block: bool) -> String {
+        let mut out = String::new();
+        self.append_selection(&mut out, start, end, block);
+        out
+    }
+
+    fn append_selection(&self, out: &mut String, start: (u64, usize), end: (u64, usize), block: bool) {
         let (mut a, mut b) = (start, end);
         if a > b {
             std::mem::swap(&mut a, &mut b);
         }
         // a block selection spans the same column range on every row
         let (bc0, bc1) = (a.1.min(b.1), a.1.max(b.1));
-        let mut out = String::new();
         let base = self.abs_base();
         let last = base + self.total_lines().saturating_sub(1) as u64;
         let lo = a.0.max(base);
         let hi = b.0.min(last);
         if lo > hi {
-            return out;
+            return;
         }
         for abs in lo..=hi {
             let Some(line) = self.line_at_abs(abs) else {
@@ -1110,7 +1115,6 @@ impl Grid {
                 out.push('\n');
             }
         }
-        out
     }
 
     /// inclusive bounds of all retained text, excluding blank screen rows after
@@ -1612,17 +1616,25 @@ impl Grid {
     /// the command line a block ran; empty when the shell never marked where
     /// the typed command begins
     pub fn command_text(&self, b: &CommandBlock) -> String {
+        self.command_text_into(b, &mut String::new()).to_string()
+    }
+
+    /// Reuse storage while scanning history; the returned slice is trimmed,
+    /// not necessarily the whole buffer.
+    pub(crate) fn command_text_into<'a>(&self, b: &CommandBlock, scratch: &'a mut String) -> &'a str {
+        scratch.clear();
         let (Some(start), Some(out)) = (b.mark.input, self.output_start(b)) else {
-            return String::new();
+            return "";
         };
         let last = out.saturating_sub(1).max(start.0);
         // Most commands use just the start of the row. Don't copy its blank
         // suffix into a temporary string only to trim it off again.
         let end = self.line_at_abs(last).and_then(|line| line.last_text_col()).unwrap_or(0);
         if last == start.0 && end < start.1 {
-            return String::new();
+            return "";
         }
-        self.selected_text(start, (last, end), false).trim().to_string()
+        self.append_selection(scratch, start, (last, end), false);
+        scratch.trim()
     }
 
     /// inclusive span of a block's output, None when it printed nothing yet

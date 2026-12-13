@@ -992,6 +992,33 @@ fn palette_filter(query: &str) -> Vec<(&'static str, PaletteAction)> {
     scored.into_iter().map(|(_, l, a)| (l, a)).collect()
 }
 
+/// Keep only the newest occurrence of each single-line palette label.
+/// Search the small result list by label, then restore newest-first order
+/// by absolute prompt line. This keeps only one copy of each result.
+fn recent_command_labels(g: &grid::Grid) -> Vec<(u64, String)> {
+    let mut rows: Vec<(u64, String)> = Vec::new();
+    let mut scratch = String::new();
+    for block in g.command_blocks().rev() {
+        // Hand-added marks and prompts without an input span have no label.
+        if block.mark.input.is_none() {
+            continue;
+        }
+        let text = g.command_text_into(&block, &mut scratch);
+        if text.is_empty() || text.contains('\n') {
+            continue;
+        }
+        let Err(pos) = rows.binary_search_by(|(_, label)| label.as_str().cmp(text)) else {
+            continue;
+        };
+        rows.insert(pos, (block.mark.line, text.to_owned()));
+        if rows.len() == 20 {
+            break;
+        }
+    }
+    rows.sort_unstable_by_key(|row| std::cmp::Reverse(row.0));
+    rows
+}
+
 /// searchable tab rows, numbered for duplicate titles and direct numeric lookup
 fn tab_filter(query: &str, labels: &[String]) -> Vec<(String, usize)> {
     let query = query.trim();
@@ -6548,16 +6575,7 @@ impl App {
     /// the focused pane's earlier commands, newest first and each only once,
     /// keyed by the absolute line of their prompt
     fn recent_commands(&self) -> Vec<(u64, String)> {
-        let Some(g) = self.focused_grid() else {
-            return Vec::new();
-        };
-        let mut seen = std::collections::HashSet::new();
-        g.command_blocks()
-            .rev()
-            .map(|b| (b.mark.line, g.command_text(&b)))
-            .filter(|(_, c)| !c.is_empty() && !c.contains('\n') && seen.insert(c.clone()))
-            .take(20)
-            .collect()
+        self.focused_grid().map_or_else(Vec::new, recent_command_labels)
     }
 
     fn select_all(&mut self) {
@@ -15619,6 +15637,39 @@ mod tests {
         assert_eq!(fuzzy_score("a", "界界界界A"), Some(0));
         assert_eq!(fuzzy_score("\u{2003}Å界 ", "Å界"), Some(15));
         assert_eq!(fuzzy_score("å", "Å"), None);
+    }
+
+    #[test]
+    fn recent_command_labels_keep_newest_single_line_values() {
+        fn record(g: &mut grid::Grid, lines: &[&str]) {
+            g.mark_prompt();
+            g.mark_input();
+            for line in lines {
+                for c in line.chars() {
+                    g.put_char(c);
+                }
+                g.linefeed();
+                g.carriage_return();
+            }
+            g.mark_output();
+        }
+
+        let mut g = grid::Grid::new(4, 16);
+        record(&mut g, &["鳥a\u{301}"]);
+        record(&mut g, &["x"]);
+        record(&mut g, &["  鳥a\u{301}  "]);
+        record(&mut g, &[" \u{2003}"]);
+        record(&mut g, &["first", "second"]);
+        g.add_mark();
+        assert_eq!(recent_command_labels(&g), [(2, "鳥a\u{301}".to_owned()), (1, "x".to_owned())]);
+
+        for i in 0..24 {
+            record(&mut g, &[&format!("row {i}")]);
+        }
+        let expected: Vec<_> = (4..24).rev().map(|i| (i + 6, format!("row {i}"))).collect();
+        assert_eq!(recent_command_labels(&g), expected);
+        g.set_scrollback_limit(0);
+        assert_eq!(recent_command_labels(&g), expected[..3]);
     }
 
     #[test]
