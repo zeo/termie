@@ -340,8 +340,16 @@ impl Row {
     /// trailing blanks are dropped except before column `keep`, so a caret
     /// past the prompt's last glyph still lands on a real position
     fn new(g: &Grid, line: &Line, keep: usize) -> Self {
-        let mut row = Row::default();
-        for (col, cell) in line.iter().enumerate() {
+        // Skip padding before allocating the row. Keep the caret's blanks,
+        // clusters on spaces and wide-cell continuations for their geometry.
+        let end = line.iter().rposition(|c| c.cluster != 0 || c.c != ' ').map_or(0, |i| i + 1);
+        let cells = &line[..end.max(keep.min(line.len()))];
+        // A wide glyph takes two cells but only one Char.
+        let mut row = Row {
+            text: String::with_capacity(cells.len()),
+            chars: Vec::with_capacity(cells.len().div_ceil(2)),
+        };
+        for (col, cell) in cells.iter().enumerate() {
             let start = row.text.len();
             if cell.cluster != 0 {
                 let cluster = g.cluster_str(cell.cluster);
@@ -412,38 +420,45 @@ impl Screen {
     /// every row as text runs: a line break ends all but the last row
     fn runs(&self) -> Vec<(NodeId, Node)> {
         let (cw, ch) = self.cell;
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.rows.len());
         for (r, row) in self.rows.iter().enumerate() {
             let y0 = self.origin.1 + r as f64 * ch;
             let newline = r + 1 < self.rows.len();
-            let chunks: Vec<&[Char]> = if row.chars.is_empty() { vec![&[]] } else { row.chars.chunks(RUN_CHARS).collect() };
+            // Even an empty row owns a run for its line break and caret.
+            let mut chunks = row.chars.chunks(RUN_CHARS);
             let mut byte = 0;
-            let count = chunks.len();
-            for (i, chars) in chunks.into_iter().enumerate() {
+            let count = chunks.len().max(1);
+            for i in 0..count {
+                let chars = chunks.next().unwrap_or_default();
                 let first = chars.first().map_or(0, |c| c.col);
                 let end = chars.last().map_or(first, |c| c.col + c.cells);
                 let len: usize = chars.iter().map(|c| c.len as usize).sum();
-                let mut value = row.text[byte..byte + len].to_string();
-                byte += len;
-                let mut lengths: Vec<u8> = chars.iter().map(|c| c.len).collect();
-                let mut positions: Vec<f32> = chars.iter().map(|c| ((c.col - first) as f64 * cw) as f32).collect();
-                let mut widths: Vec<f32> = chars.iter().map(|c| (c.cells as f64 * cw) as f32).collect();
                 let tail = i + 1 == count;
-                if tail && newline {
-                    value.push('\n');
-                    lengths.push(1);
-                    positions.push(((end - first) as f64 * cw) as f32);
-                    widths.push(0.0);
-                }
+                let extra = usize::from(tail && newline);
+                let mut value = String::with_capacity(len + extra);
+                value.push_str(&row.text[byte..byte + len]);
+                byte += len;
+                let mut lengths = Vec::with_capacity(chars.len() + extra);
+                let mut positions = Vec::with_capacity(chars.len() + extra);
+                let mut widths = Vec::with_capacity(chars.len() + extra);
                 let mut words = Vec::new();
                 let (mut gap, mut off) = (i == 0, 0);
                 for (k, c) in chars.iter().enumerate() {
+                    lengths.push(c.len);
+                    positions.push(((c.col - first) as f64 * cw) as f32);
+                    widths.push((c.cells as f64 * cw) as f32);
                     let blank = value.as_bytes()[off] == b' ';
                     if gap && !blank {
                         words.push(k as u8);
                     }
                     gap = blank;
                     off += c.len as usize;
+                }
+                if tail && newline {
+                    value.push('\n');
+                    lengths.push(1);
+                    positions.push(((end - first) as f64 * cw) as f32);
+                    widths.push(0.0);
                 }
                 let mut node = Node::new(Role::TextRun);
                 node.set_bounds(Rect::new(
@@ -631,6 +646,20 @@ mod tests {
         let update = tree(Vec::new());
         assert!(update.nodes.iter().all(|(id, _)| *id != TERMINAL && id.0 & RUN_BASE == 0));
         assert_eq!(update.focus, TERMINAL);
+    }
+
+    #[test]
+    fn padding_keeps_clusters_empty_rows_and_a_caret_beyond_text() {
+        let t = screen_of("x \u{301}   \r\n\r\n\x1b[3;6H".as_bytes(), 3, 80);
+        let screen = Screen::new(&t, (0.0, 0.0), (8.0, 16.0), None);
+        let runs = screen.runs();
+        assert_eq!(runs.len(), 3);
+        assert_eq!(runs[0].1.value(), Some("x \u{301}\n"));
+        assert_eq!(runs[0].1.character_lengths(), [1, 3, 1]);
+        assert_eq!(runs[1].1.value(), Some("\n"));
+        assert_eq!(runs[1].1.character_widths(), Some(&[0.0][..]));
+        assert_eq!(runs[2].1.value(), Some("     "));
+        assert_eq!(screen.caret, (2, 5));
     }
 
     #[test]
