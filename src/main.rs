@@ -1536,28 +1536,33 @@ fn key_label(key: &Key) -> Option<String> {
 
 /// a keybindings.conf combo as people write it on a keycap: "Ctrl+Shift+PgUp"
 fn display_combo(combo: &str) -> String {
-    combo
-        .split('+')
-        .map(|part| match part {
-            "ctrl" => "Ctrl".to_string(),
-            "shift" => "Shift".to_string(),
-            "alt" => "Alt".to_string(),
-            "super" => if cfg!(windows) { "Win" } else { "Super" }.to_string(),
-            "pageup" => "PgUp".to_string(),
-            "pagedown" => "PgDn".to_string(),
-            "up" => "\u{2191}".to_string(),
-            "down" => "\u{2193}".to_string(),
-            "left" => "\u{2190}".to_string(),
-            "right" => "\u{2192}".to_string(),
-            "esc" => "Esc".to_string(),
-            p if p.chars().count() == 1 => p.to_uppercase(),
+    let mut label = String::with_capacity(combo.len());
+    for (i, part) in combo.split('+').enumerate() {
+        if i != 0 {
+            label.push('+');
+        }
+        match part {
+            "ctrl" => label.push_str("Ctrl"),
+            "shift" => label.push_str("Shift"),
+            "alt" => label.push_str("Alt"),
+            "super" => label.push_str(if cfg!(windows) { "Win" } else { "Super" }),
+            "pageup" => label.push_str("PgUp"),
+            "pagedown" => label.push_str("PgDn"),
+            "up" => label.push('\u{2191}'),
+            "down" => label.push('\u{2193}'),
+            "left" => label.push('\u{2190}'),
+            "right" => label.push('\u{2192}'),
+            "esc" => label.push_str("Esc"),
             p => {
-                let mut c = p.chars();
-                c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+                let mut chars = p.chars();
+                if let Some(first) = chars.next() {
+                    label.extend(first.to_uppercase());
+                    label.push_str(chars.as_str());
+                }
             }
-        })
-        .collect::<Vec<_>>()
-        .join("+")
+        }
+    }
+    label
 }
 
 /// format a chord back to a keybindings.conf combo like "ctrl+shift+t"; None when
@@ -6753,15 +6758,23 @@ impl App {
             })
         } else {
             self.palette.as_ref().map(|p| {
-                let defaults = default_keybindings();
-                let (items, hints): (Vec<String>, Vec<String>) = self
-                    .palette_choices(p.mode, &p.query)
+                let choices = self.palette_choices(p.mode, &p.query);
+                let selected = p.selected.min(choices.len().saturating_sub(1));
+                // Both the painter and accessibility expose just this window.
+                // Keep absolute indices, but only format shortcuts they can show.
+                let visible = render::palette_window(selected, choices.len());
+                let defaults = if choices.is_empty() { Vec::new() } else { default_keybindings() };
+                let (items, hints) = choices
                     .into_iter()
-                    .map(|(l, a)| (l, self.shortcut_hint(a, &defaults)))
+                    .enumerate()
+                    .map(|(i, (label, action))| {
+                        let hint = if visible.contains(&i) { self.shortcut_hint(action, &defaults) } else { String::new() };
+                        (label, hint)
+                    })
                     .unzip();
                 render::PaletteView {
                     query: p.query.clone(),
-                    selected: p.selected.min(items.len().saturating_sub(1)),
+                    selected,
                     items,
                     hints,
                     scope: match p.mode {
@@ -15277,6 +15290,16 @@ mod tests {
         assert_eq!(parse_color("#f80"), Some(color::Rgb::new(255, 136, 0)));
         assert_eq!(parse_color("255, 136, 0"), Some(color::Rgb::new(255, 136, 0)));
         assert_eq!(parse_color("nope"), None);
+    }
+
+    #[test]
+    fn shortcut_display_keeps_special_keys_unicode_and_separators() {
+        assert_eq!(display_combo("ctrl+shift+pageup"), "Ctrl+Shift+PgUp");
+        assert_eq!(display_combo("alt+left"), "Alt+\u{2190}");
+        assert_eq!(display_combo("ctrl+ß"), "Ctrl+SS");
+        assert_eq!(display_combo("super+tab"), if cfg!(windows) { "Win+Tab" } else { "Super+Tab" });
+        assert_eq!(display_combo("a++b+"), "A++B+");
+        assert_eq!(display_combo(""), "");
     }
 
     #[test]

@@ -198,16 +198,17 @@ pub(crate) fn preedit_cell_offset(text: &str, at: usize) -> usize {
         .sum()
 }
 
-/// first row of the nine-row palette window that keeps `selected` in view
-fn palette_first(selected: usize, total: usize) -> usize {
-    selected.saturating_sub(8).min(total.saturating_sub(9))
+/// Absolute rows shared by shortcut formatting, drawing and accessibility.
+pub(crate) fn palette_window(selected: usize, total: usize) -> std::ops::Range<usize> {
+    let first = selected.saturating_sub(8).min(total.saturating_sub(9));
+    first..(first + 9).min(total)
 }
 
 /// command-palette display state
 pub struct PaletteView {
     pub query: String,
     pub items: Vec<String>,
-    /// parallel to `items`: the row's shortcut ("Ctrl+Shift+E"), empty if none
+    /// parallel to `items`: shortcuts for visible rows, empty if none
     pub hints: Vec<String>,
     pub selected: usize,
     pub scope: &'static str,
@@ -5758,8 +5759,9 @@ impl Renderer {
         // row scrolls instead of highlighting off-screen (fonts lists easily
         // exceed nine); clicks map back through `first` to absolute indices
         let total = pv.items.len();
-        let first = palette_first(pv.selected, total);
-        let items = &pv.items[first..(first + 9).min(total)];
+        let visible = palette_window(pv.selected, total);
+        let first = visible.start;
+        let items = &pv.items[visible];
         let selected = pv.selected;
         let scope = pv.scope;
         let INK_0 = self.palette.ink0;
@@ -6177,19 +6179,15 @@ impl Renderer {
         }
         if let Some(pv) = self.palette_view.as_ref() {
             let total = pv.items.len();
-            let first = palette_first(pv.selected, total);
+            let visible = palette_window(pv.selected, total);
+            let first = visible.start;
             let geom = self.palette_geom;
             let gap = tokens::px(tokens::SPACE_XS, self.scale);
-            let options = pv
-                .items
-                .iter()
-                .enumerate()
-                .skip(first)
-                .take(9)
-                .map(|(i, label)| Item {
+            let options = visible
+                .map(|i| Item {
                     id: i as u32,
                     role: Role::ListBoxOption,
-                    label: label.clone(),
+                    label: pv.items[i].clone(),
                     shortcut: pv.hints.get(i).cloned(),
                     bounds: geom.map(|((bx, by, bw, _), row_h, ..)| rect((bx, by + row_h * (i - first + 1) as f32 + gap, bw, row_h))),
                     selected: Some(i == pv.selected),
@@ -7287,6 +7285,20 @@ mod tests {
         clip_image_v, CursorShape, FontId, GlyphAtlas, Instance, LinkPreview, Palette, Renderer,
         Terminal, ThemeId,
     };
+
+    #[test]
+    fn palette_window_keeps_absolute_indices_across_page_changes() {
+        use super::palette_window;
+
+        assert_eq!(palette_window(0, 0), 0..0);
+        assert_eq!(palette_window(8, 24), 0..9);
+        assert_eq!(palette_window(9, 24), 1..10);
+        assert_eq!(palette_window(15, 24), 7..16);
+        assert_eq!(palette_window(23, 24), 15..24);
+        // Filtering can leave a selection past the shortened end.
+        assert_eq!(palette_window(23, 10), 1..10);
+        assert_eq!(palette_window(usize::MAX, 4), 0..4);
+    }
 
     #[test]
     fn tracked_labels_borrow_or_clip_at_the_pixel_boundary() {
