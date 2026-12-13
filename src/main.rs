@@ -4129,6 +4129,32 @@ type A11yScreenKey = (usize, u64, usize, [u64; 4], Option<render::SelSpan>);
 
 const SYNC_PAINT_DEADLINE: Duration = Duration::from_millis(100);
 
+/// Decide whether to redraw the main window's cursor or command indicator
+/// and when to check again. Probe minimization only when a frame is due.
+/// Focus and resize events request a fresh paint on restore.
+fn idle_frame_wait(
+    next: &mut Option<Instant>,
+    now: Instant,
+    interval_ms: Option<u64>,
+    minimized: impl FnOnce() -> bool,
+) -> (bool, Option<u64>) {
+    let Some(ms) = interval_ms else {
+        *next = None;
+        return (false, None);
+    };
+    if let Some(due) = *next
+        && due > now
+    {
+        return (false, Some(due.duration_since(now).as_millis() as u64 + 1));
+    }
+    if minimized() {
+        *next = None;
+        return (false, None);
+    }
+    *next = Some(now + Duration::from_millis(ms));
+    (true, Some(ms + 1))
+}
+
 /// whether pane output should paint now: held while a DEC 2026 frame is open
 fn paint_after_output(pending: &mut Option<Instant>, in_sync: bool) -> bool {
     if in_sync {
@@ -14089,9 +14115,6 @@ impl ApplicationHandler<UserEvent> for App {
         }
         #[cfg(target_os = "linux")]
         self.poll_kwin_drag_probe();
-        // only tick (~2 redraws/sec) when a blinking cursor is actually on screen;
-        // otherwise stay event-driven so idle panes cost nothing. content changes
-        // already request redraws from their own events (pty output, keys, resize)
         // the main window's idle wakeup need (ms), or None when it can fully sleep
         let main_ms: Option<u64> = if self.any_flash() {
             // the bell glow decays smoothly
@@ -14106,26 +14129,13 @@ impl ApplicationHandler<UserEvent> for App {
                 .and_then(|r| r.cursor_wake_ms())
                 .map(|ms| ms.max(33));
             let ms = blink.into_iter().chain(r.and_then(|r| r.ambient_wake_ms())).min();
-            // each paint re-enters this loop, so redraw only when the frame is
-            // due or the fade would run at the display's refresh rate
-            let now = Instant::now();
-            match ms {
-                Some(ms) => {
-                    let due = *self.idle_frame_at.get_or_insert(now);
-                    let next = if now >= due {
-                        self.redraw();
-                        now + Duration::from_millis(ms)
-                    } else {
-                        due
-                    };
-                    self.idle_frame_at = Some(next);
-                    Some(next.saturating_duration_since(now).as_millis() as u64 + 1)
-                }
-                None => {
-                    self.idle_frame_at = None;
-                    None
-                }
+            let (redraw, wait) = idle_frame_wait(&mut self.idle_frame_at, Instant::now(), ms, || {
+                self.pw.window.as_ref().and_then(|w| w.is_minimized()).unwrap_or(false)
+            });
+            if redraw {
+                self.redraw();
             }
+            wait
         };
         // a torn-off window mid-animation needs ~60fps wakeups; take the soonest
         // of the main window's need and the satellite tick so neither is starved
@@ -14479,6 +14489,24 @@ mod tests {
         assert!(!take_bell(&mut bell, &mut quiet, false, start));
         assert_eq!((bell, quiet), (false, None));
         assert!(!take_bell(&mut bell, &mut quiet, true, start), "no pending bell");
+    }
+
+    #[test]
+    fn idle_frames_stop_when_minimized_and_restart_without_a_stale_deadline() {
+        let start = Instant::now();
+        let mut next = None;
+        assert_eq!(idle_frame_wait(&mut next, start, Some(50), || false), (true, Some(51)));
+        let early = start + Duration::from_millis(20);
+        assert_eq!(idle_frame_wait(&mut next, early, Some(33), || panic!("not due")), (false, Some(31)));
+
+        let due = start + Duration::from_millis(50);
+        assert_eq!(idle_frame_wait(&mut next, due, Some(50), || true), (false, None));
+        assert_eq!(next, None);
+        let restored = due + Duration::from_millis(5);
+        assert_eq!(idle_frame_wait(&mut next, restored, Some(33), || false), (true, Some(34)));
+        assert_eq!(next, Some(restored + Duration::from_millis(33)));
+        assert_eq!(idle_frame_wait(&mut next, restored, None, || panic!("idle")), (false, None));
+        assert_eq!(next, None);
     }
 
     #[test]
