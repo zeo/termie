@@ -772,34 +772,36 @@ const PALETTE_ACTIONS: &[(&str, PaletteAction)] = &[
 
 /// fuzzy subsequence score of `query` against `label`: every query char must
 /// appear in order; contiguous runs, word-boundary hits, and earlier matches
-/// score higher. None when the query is not a subsequence. case-insensitive
+/// score higher. None when the query is not a subsequence. Fold ASCII case
+/// only, and count positions in Unicode scalars rather than UTF-8 bytes.
 fn fuzzy_score(query: &str, label: &str) -> Option<i32> {
-    let q: Vec<char> = query.trim().chars().map(|c| c.to_ascii_lowercase()).collect();
-    if q.is_empty() {
+    let mut query = query.trim().chars();
+    let Some(mut needle) = query.next() else {
         return Some(0);
-    }
-    let lab: Vec<char> = label.chars().collect();
+    };
     let mut score = 0i32;
-    let mut qi = 0usize;
-    let mut prev: Option<usize> = None;
-    for (li, &lc) in lab.iter().enumerate() {
-        if qi >= q.len() {
-            break;
-        }
-        if lc.to_ascii_lowercase() == q[qi] {
+    let mut boundary = true;
+    let mut contiguous = false;
+    for (i, c) in label.chars().enumerate() {
+        let matched = c.eq_ignore_ascii_case(&needle);
+        if matched {
             score += 1;
-            if prev == Some(li.wrapping_sub(1)) {
-                score += 5; // contiguous with the previous match
+            if contiguous {
+                score += 5;
             }
-            if li == 0 || matches!(lab.get(li - 1), Some(' ' | '-' | '_' | ':')) {
-                score += 8; // at a word boundary
+            if boundary {
+                score += 8;
             }
-            score -= (li as i32) / 4; // earlier matches slightly preferred
-            prev = Some(li);
-            qi += 1;
+            score -= (i as i32) / 4;
+            let Some(next) = query.next() else {
+                return Some(score);
+            };
+            needle = next;
         }
+        contiguous = matched;
+        boundary = matches!(c, ' ' | '-' | '_' | ':');
     }
-    (qi == q.len()).then_some(score)
+    None
 }
 
 /// palette entries matching `query`, best match first (stable by label on ties)
@@ -6023,7 +6025,7 @@ impl App {
         let mut scored: Vec<(i32, &String)> = self
             .font_families
             .iter()
-            .filter_map(|f| fuzzy_score(q, &f.to_ascii_lowercase()).map(|s| (s, f)))
+            .filter_map(|f| fuzzy_score(q, f).map(|s| (s, f)))
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
         scored.into_iter().map(|(_, f)| f.clone()).collect()
@@ -14842,7 +14844,7 @@ mod tests {
         }
         let mut scored: Vec<(i32, &String)> = families
             .iter()
-            .filter_map(|f| fuzzy_score(q, &f.to_ascii_lowercase()).map(|s| (s, f)))
+            .filter_map(|f| fuzzy_score(q, f).map(|s| (s, f)))
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
         scored.into_iter().map(|(_, f)| f.clone()).collect()
@@ -15546,6 +15548,18 @@ mod tests {
         assert_eq!(restore_viewer_tab(1, 1, 2, true), None);
         // empty window
         assert_eq!(restore_viewer_tab(0, 0, 0, true), None);
+    }
+
+    #[test]
+    fn fuzzy_score_uses_scalar_positions_and_ascii_case() {
+        assert_eq!(fuzzy_score("  sp  ", "Split"), Some(15));
+        for label in ["new tab", "new-tab", "new_tab", "new:tab"] {
+            assert_eq!(fuzzy_score("nT", label), Some(17));
+        }
+        assert_eq!(fuzzy_score("a", "界界界A"), Some(1));
+        assert_eq!(fuzzy_score("a", "界界界界A"), Some(0));
+        assert_eq!(fuzzy_score("\u{2003}Å界 ", "Å界"), Some(15));
+        assert_eq!(fuzzy_score("å", "Å"), None);
     }
 
     #[test]
