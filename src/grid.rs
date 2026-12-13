@@ -235,6 +235,12 @@ pub struct Line {
     pub wrapped: bool,
 }
 
+impl Line {
+    fn last_text_col(&self) -> Option<usize> {
+        self.iter().rposition(|cell| cell.cluster != 0 || !matches!(cell.c, ' ' | '\0'))
+    }
+}
+
 impl std::ops::Deref for Line {
     type Target = Vec<Cell>;
     fn deref(&self) -> &Vec<Cell> {
@@ -1044,9 +1050,7 @@ impl Grid {
         let base = self.abs_base();
         (0..self.total_lines()).rev().find_map(|i| {
             let line = self.line_at_abs(base + i as u64)?;
-            let col = line
-                .iter()
-                .rposition(|cell| cell.cluster != 0 || !matches!(cell.c, ' ' | '\0'))?;
+            let col = line.last_text_col()?;
             Some(((base, 0), (base + i as u64, col)))
         })
     }
@@ -1530,7 +1534,13 @@ impl Grid {
             return String::new();
         };
         let last = out.saturating_sub(1).max(start.0);
-        self.selected_text(start, (last, self.cols), false).trim().to_string()
+        // Most commands use just the start of the row. Don't copy its blank
+        // suffix into a temporary string only to trim it off again.
+        let end = self.line_at_abs(last).and_then(|line| line.last_text_col()).unwrap_or(0);
+        if last == start.0 && end < start.1 {
+            return String::new();
+        }
+        self.selected_text(start, (last, end), false).trim().to_string()
     }
 
     /// inclusive span of a block's output, None when it printed nothing yet
@@ -3074,6 +3084,34 @@ mod tests {
         }
         g.linefeed();
         assert_eq!(g.selected_text(sel.0, sel.1, false), "bb");
+    }
+
+    #[test]
+    fn command_text_skips_padding_without_copying_the_prompt_or_cutting_clusters() {
+        for (input, expected) in [
+            ("", ""),
+            ("   ", ""),
+            (" \u{2003}echo \u{301}  ", "echo \u{301}"),
+            ("  echo this wraps across rows 界  ", "echo this wraps across rows 界"),
+            ("a  \n  b  ", "a\n  b"),
+        ] {
+            let mut g = Grid::new(6, 16);
+            g.mark_prompt();
+            g.put_char('>');
+            g.put_char(' ');
+            g.mark_input();
+            for c in input.chars() {
+                if c == '\n' {
+                    g.linefeed();
+                    g.carriage_return();
+                } else {
+                    g.put_char(c);
+                }
+            }
+            g.linefeed();
+            g.mark_output();
+            assert_eq!(g.command_text(&g.focused_block().unwrap()), expected);
+        }
     }
 
     #[test]
