@@ -3778,6 +3778,12 @@ impl Renderer {
 
         for r in 0..grid.rows {
             let line = grid.line_at(r);
+            // Ordinary rows have no background quads. Inverse cells can
+            // paint their foreground as a background even on a plain row.
+            let cells = &line[..line.len().min(grid.cols)];
+            if cells.iter().all(|cell| matches!(cell.bg, Color::DefaultBg) && !cell.attrs.inverse()) {
+                continue;
+            }
             let mut run_start = 0usize;
             let mut run_bg = None;
             for c in 0..=grid.cols {
@@ -3864,7 +3870,26 @@ impl Renderer {
             let mut liga_until = 0usize;
             let mut liga_strip: Option<Instance> = None;
             let mut ph_prev: Option<PhPrev> = None;
-            for c in 0..grid.cols {
+            // Backgrounds and match highlights are already down. Skip blank
+            // tails, but keep decorations, cursor and transient overlays.
+            let overlay = sel_norm.is_some_and(|(s, e, _)| r >= s.0 && r <= e.0)
+                || link.is_some_and(|(lr, _, _)| r == lr);
+            let end = if overlay {
+                grid.cols
+            } else {
+                let cells = &line[..line.len().min(grid.cols)];
+                let ink = cells
+                    .iter()
+                    .rposition(|cell| {
+                        !matches!(cell.c, ' ' | '\0')
+                            || cell.attrs.underline() != crate::grid::UnderlineStyle::None
+                            || cell.attrs.strike()
+                            || cell.attrs.overline()
+                    })
+                    .map_or(0, |col| col + 1);
+                if show_cursor && r == crow { ink.max((ccol + 1).min(grid.cols)) } else { ink }
+            };
+            for c in 0..end {
                 let cell = line.get(c).copied().unwrap_or_default();
                 if cell.attrs.hidden() {
                     continue;
@@ -7226,6 +7251,42 @@ mod tests {
         clip_image_v, CursorShape, FontId, GlyphAtlas, Instance, LinkPreview, Palette, Renderer,
         Terminal, ThemeId,
     };
+
+    #[test]
+    fn blank_cells_keep_decorations_cursor_and_transient_overlays() {
+        let mut term = Terminal::new(1, 8);
+        term.grid.cursor.visible = false;
+        let mut atlas = GlyphAtlas::new(14.0, 12.5, 1.0, None, 1.32);
+        let palette = Palette::from_theme(ThemeId::Instrument);
+        let cell_w = atlas.metrics(FontId::Content).cell_w;
+        let mut columns = |term: &Terminal, sel, link| {
+            let mut out = Vec::new();
+            Renderer::draw_grid(
+                &mut atlas, &palette, &mut out, term, 0.0, 0.0, true, 1.0, 1.0,
+                2.0, CursorShape::Bar, sel, link, &[], true, 1.0, false,
+            );
+            out.iter().map(|instance| instance.pos[0] / cell_w).collect::<Vec<_>>()
+        };
+
+        assert!(columns(&term, None, None).is_empty());
+        term.grid.lines[0][7].attrs.set_inverse(true);
+        assert_eq!(columns(&term, None, None), [7.0]);
+        term.grid.lines[0][7].attrs.set_inverse(false);
+        term.grid.lines[0][1].bg = crate::color::Color::Indexed(1);
+        term.grid.lines[0][2].attrs.set_underline(crate::grid::UnderlineStyle::Single);
+        assert_eq!(columns(&term, None, None), [1.0, 2.0]);
+        term.grid.lines[0][3].attrs.set_strike(true);
+        assert_eq!(columns(&term, None, None), [1.0, 2.0, 3.0]);
+        term.grid.lines[0][4].attrs.set_overline(true);
+        assert_eq!(columns(&term, None, None), [1.0, 2.0, 3.0, 4.0]);
+        term.grid.goto(0, 6);
+        term.grid.cursor.visible = true;
+        assert_eq!(columns(&term, None, None), [1.0, 2.0, 3.0, 4.0, 6.0]);
+        term.grid.cursor.visible = false;
+        let selected = Some(((0, 7), (0, 7), false));
+        assert_eq!(columns(&term, selected, None), [1.0, 2.0, 3.0, 4.0, 7.0]);
+        assert_eq!(columns(&term, None, Some((0, 7, 8))), [1.0, 2.0, 3.0, 4.0, 7.0]);
+    }
 
     #[test]
     fn tab_label_clips_by_character_and_reuses_space() {
