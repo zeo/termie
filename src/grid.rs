@@ -1756,21 +1756,7 @@ impl Grid {
             self.append_combining(c);
             return;
         }
-        // kitty row/column diacritics always ride their placeholder cell — the
-        // rowcolumn table spans scripts the compact zero-width table doesn't fold
-        if crate::image::rowcol_index(c).is_some()
-            && self
-                .prev_glyph_cell()
-                .and_then(|(r, pc)| self.lines.get(r).and_then(|l| l.get(pc)))
-                .map(|cell| cell.c == crate::image::PLACEHOLDER)
-                .unwrap_or(false)
-        {
-            self.append_combining(c);
-            return;
-        }
-        // a glyph right after a ZWJ continues the previous cell's emoji
-        // sequence (family / profession clusters) instead of opening a new cell
-        if self.join_zwj_sequence(c) {
+        if self.join_previous(c) {
             return;
         }
         if self.cursor.wrap_pending {
@@ -2295,15 +2281,20 @@ impl Grid {
         }
     }
 
-    /// fold a printable char into the previous cell when that cell's cluster
-    /// ends with a ZWJ and its base glyph is wide — the emoji-sequence case
-    /// (family, profession, heart couples). narrow bases (e.g. arabic letters,
-    /// which also use ZWJ) keep their own cells. false = write a normal cell
-    fn join_zwj_sequence(&mut self, c: char) -> bool {
+    /// Only image placeholders need the row/column diacritic table. Share
+    /// the previous-cell lookup with emoji continuation so ordinary Unicode
+    /// text doesn't need a binary search per character.
+    fn join_previous(&mut self, c: char) -> bool {
         let Some((row, col)) = self.prev_glyph_cell() else {
             return false;
         };
-        let cell = self.lines[row][col];
+        let cell = &self.lines[row][col];
+        if cell.c == crate::image::PLACEHOLDER && crate::image::rowcol_index(c).is_some() {
+            self.append_combining(c);
+            return true;
+        }
+        // Only a wide glyph ending in ZWJ takes the next printable character.
+        // Narrow bases such as Arabic letters keep their own cells.
         if !self.cluster_str(cell.cluster).ends_with('\u{200D}') {
             return false;
         }
@@ -2729,6 +2720,25 @@ mod tests {
         g.put_char('x');
         g.erase_in_display(2);
         assert_eq!(g.lines[0][0].c, ' ');
+    }
+
+    #[test]
+    fn placeholder_at_the_margin_keeps_the_next_wide_glyph_separate() {
+        let mut g = Grid::new(2, 4);
+        g.goto(0, 3);
+        let ph = crate::image::PLACEHOLDER;
+        g.put_char(ph);
+        g.put_char('\u{5C4}');
+        assert!(g.cursor.wrap_pending);
+        assert_eq!(g.cluster_str(g.lines[0][3].cluster), format!("{ph}\u{5C4}"));
+
+        // An ordinary printable glyph in the table's search range starts its
+        // own cell, including after a marked placeholder at the right margin.
+        g.put_char('界');
+        assert!(g.lines[0].wrapped);
+        assert_eq!(g.lines[1][0].c, '界');
+        assert_eq!(g.lines[1][1].c, '\0');
+        assert_eq!((g.cursor.row, g.cursor.col), (1, 2));
     }
 
     // kitty placeholder diacritics outside the compact zero-width table still
