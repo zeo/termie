@@ -12,6 +12,14 @@ const MAX_SEARCH_MATCHES: usize = 100_000;
 const MAX_SEARCH_WORK: usize = 4_000_000;
 const MAX_SEARCH_RUN_CHARS: usize = 65_536;
 
+// A hard row with no interior wide continuations maps one character per
+// column. Other runs keep their coordinates in scan order, newest first.
+#[derive(Clone, Copy)]
+enum SearchCells<'a> {
+    Row(usize),
+    Indexed(&'a [(usize, usize)]),
+}
+
 #[derive(Default, Debug, PartialEq, Eq)]
 pub struct SearchMatches {
     pub hits: Vec<SearchHit>,
@@ -842,12 +850,14 @@ impl Grid {
 
     fn search_hit(
         &self,
-        map: &[(usize, usize)],
+        map: SearchCells<'_>,
         start: usize,
         end: usize,
     ) -> SearchHit {
-        let (start_line, start_col) = map[start];
-        let (end_line, end_col) = map[end - 1];
+        let ((start_line, start_col), (end_line, end_col)) = match map {
+            SearchCells::Row(row) => ((row, start), (row, end - 1)),
+            SearchCells::Indexed(cells) => (cells[cells.len() - 1 - start], cells[cells.len() - end]),
+        };
         let line = self.line_at_global(end_line);
         let (end_line, end_col) = if line
             .get(end_col + 1)
@@ -961,7 +971,7 @@ impl Grid {
         &self,
         budget: &mut usize,
         case: bool,
-        mut f: impl FnMut(&[char], &[(usize, usize)]) -> bool,
+        mut f: impl FnMut(&[char], SearchCells<'_>) -> bool,
     ) -> bool {
         let total = self.total_lines();
         let mut text: Vec<char> = Vec::new();
@@ -970,6 +980,46 @@ impl Grid {
         while end > 0 {
             text.clear();
             map.clear();
+            // Charge a complete, unwrapped row at once, including padding.
+            // Wrapped runs and partial budgets still need the per-cell path.
+            let row = end - 1;
+            let line = self.line_at_global(row);
+            if !line.wrapped
+                && line.len() <= *budget
+                && line.len() <= MAX_SEARCH_RUN_CHARS
+                && (row == 0 || !self.line_at_global(row - 1).wrapped)
+            {
+                *budget -= line.len();
+                let used = line.last_text_col().map_or(0, |col| col + 1);
+                let cells = &line[..used];
+                // Search from the right, like the surrounding newest-first
+                // walk. A final wide cell still extends via search_hit.
+                let positions = if cells.iter().rev().any(|c| c.c == '\0') {
+                    for (col, cell) in cells.iter().enumerate().rev() {
+                        if cell.c != '\0' {
+                            text.push(if case { cell.c } else { crate::regex::fold(cell.c) });
+                            map.push((row, col));
+                        }
+                    }
+                    text.reverse();
+                    SearchCells::Indexed(&map)
+                } else {
+                    // The same scratch later holds wrapped runs. Keep its usual
+                    // power-of-two growth even after an odd-width first row.
+                    if cells.len() > text.capacity() {
+                        text.reserve(cells.len().next_power_of_two());
+                    }
+                    text.extend(cells.iter().map(|cell| {
+                        if case { cell.c } else { crate::regex::fold(cell.c) }
+                    }));
+                    SearchCells::Row(row)
+                };
+                if !f(&text, positions) {
+                    return true;
+                }
+                end = row;
+                continue;
+            }
             let mut start = end;
             let mut clipped = false;
             loop {
@@ -1001,8 +1051,7 @@ impl Grid {
                 }
             }
             text.reverse();
-            map.reverse();
-            if !f(&text, &map) {
+            if !f(&text, SearchCells::Indexed(&map)) {
                 return true;
             }
             if clipped {
@@ -4018,6 +4067,37 @@ mod tests {
         assert!(g.search("xyz", false).hits.is_empty());
         assert!(g.search("world", true).hits.is_empty());
         assert_eq!(g.search("World", true).hits, vec![hit(0, 6, 0, 11)]);
+    }
+
+    #[test]
+    fn search_charges_padding_and_keeps_mixed_rows_in_newest_first_budget_order() {
+        let mut g = Grid::new(3, 6);
+        for (row, label) in ["     a", "A漢b", "a"].into_iter().enumerate() {
+            g.goto(row, 0);
+            for c in label.chars() {
+                g.put_char(c);
+            }
+        }
+        // Exactly two physical rows fit. Even the five spaces after 'a'
+        // consume work; none of the oldest row has been examined yet.
+        let two = g.search_limited("a", false, 12, 2);
+        assert_eq!(two.hits, vec![hit(1, 0, 1, 1), hit(2, 0, 2, 1)]);
+        assert!(two.budget_exhausted);
+        assert!(!two.truncated);
+
+        // One more cell sees the oldest match at the right edge. The hit
+        // limit wins before reporting a partially scanned row.
+        let three = g.search_limited("a", false, 13, 2);
+        assert_eq!(three.hits, two.hits);
+        assert!(three.truncated);
+        assert!(!three.budget_exhausted);
+        // With only a final wide glyph, the text is contiguous but the
+        // highlight must still include its second column.
+        g.goto(2, 1);
+        g.put_char('漢');
+        assert_eq!(g.search("a漢", true).hits, vec![hit(2, 0, 2, 3)]);
+        let re = crate::regex::Regex::compile("a漢b", false).expect("compile");
+        assert_eq!(g.search_regex(&re).hits, vec![hit(1, 0, 1, 4)]);
     }
 
     #[test]
