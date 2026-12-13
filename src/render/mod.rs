@@ -626,15 +626,66 @@ fn pane_seam(a: Rect, b: Rect, tol: f32, hair: f32) -> Option<Rect> {
     None
 }
 
-/// compact elapsed time: 3.2s, 42s, 3m 05s, 1h 02m
-fn fmt_duration(d: std::time::Duration) -> String {
-    let secs = d.as_secs();
-    match secs {
-        0..10 => format!("{:.1}s", d.as_secs_f32()),
-        10..60 => format!("{secs}s"),
-        60..3600 => format!("{}m {:02}s", secs / 60, secs % 60),
-        _ => format!("{}h {:02}m", secs / 3600, secs / 60 % 60),
+/// Keep the current command alongside its rendered text. The exit code
+/// and exact duration both affect the label, even within a single tenth.
+#[derive(Default)]
+struct StatusBar {
+    cwd: Option<String>,
+    command: CommandState,
+    shown_second: u64,
+    text: String,
+}
+
+impl StatusBar {
+    fn set(&mut self, status: StatusView) {
+        if self.command != status.command {
+            self.command = status.command;
+            self.text.clear();
+        }
+        self.cwd = status.cwd;
     }
+
+    /// Refresh the text lazily, returning its mark (1 running, 2 ok, 4 failed).
+    fn refresh_command(&mut self) -> Option<u8> {
+        use std::fmt::Write;
+
+        match self.command {
+            CommandState::Idle => None,
+            CommandState::Running(since) => {
+                let elapsed = since.elapsed();
+                if self.text.is_empty() || self.shown_second != elapsed.as_secs() {
+                    self.shown_second = elapsed.as_secs();
+                    self.text.clear();
+                    self.text.push_str("running ");
+                    append_duration(&mut self.text, elapsed);
+                }
+                Some(1)
+            }
+            CommandState::Finished { code, took } => {
+                let failure = code.filter(|&c| c != 0);
+                if self.text.is_empty() {
+                    if let Some(c) = failure {
+                        let _ = write!(self.text, "exit {c} \u{00b7} ");
+                    }
+                    append_duration(&mut self.text, took);
+                }
+                Some(if failure.is_some() { 4 } else { 2 })
+            }
+        }
+    }
+}
+
+/// compact elapsed time: 3.2s, 42s, 3m 05s, 1h 02m
+fn append_duration(text: &mut String, d: std::time::Duration) {
+    use std::fmt::Write;
+
+    let secs = d.as_secs();
+    let _ = match secs {
+        0..10 => write!(text, "{:.1}s", d.as_secs_f32()),
+        10..60 => write!(text, "{secs}s"),
+        60..3600 => write!(text, "{}m {:02}s", secs / 60, secs % 60),
+        _ => write!(text, "{}h {:02}m", secs / 3600, secs / 60 % 60),
+    };
 }
 
 /// keep the tail of a path that's too long: "…/src/render"
@@ -1011,7 +1062,7 @@ pub struct Renderer {
     /// parallel to `tabs`: user-picked tint (ansi palette index 1-6)
     tab_colors: Vec<Option<u8>>,
     active_tab: usize,
-    status: StatusView,
+    status: StatusBar,
     /// program-notification text shown in the status bar's right cluster in
     /// place of READY; the app expires it after a few seconds unless it is an
     /// error, which stays until dismissed
@@ -1025,10 +1076,8 @@ pub struct Renderer {
     /// bar until installed. its hit rect is rebuilt each paint
     update_chip: Option<String>,
     update_hit: Option<(f32, f32, f32, f32)>,
-    /// cached status-bar strings so the per-frame paint doesn't re-format them:
-    /// (cols, rows, "W×H") and (command-state key, text)
+    /// Cached grid dimensions (cols, rows, "W×H") for the resize readout.
     status_size: (usize, usize, String),
-    status_cmd: (u64, String),
     /// installed plugins (display name, enabled) for the settings PLUGINS panel
     plugins_installed: Vec<(String, bool)>,
     /// the live keymap for the settings KEYBINDINGS rows: (action, chord)
@@ -1751,7 +1800,7 @@ impl Renderer {
             tab_status: Vec::new(),
             tab_colors: Vec::new(),
             active_tab: 0,
-            status: StatusView::default(),
+            status: StatusBar::default(),
             notice: None,
             link_preview: None,
             update_chip: None,
@@ -1760,7 +1809,6 @@ impl Renderer {
             notice_hit: None,
             chrome_focus: None,
             status_size: (usize::MAX, usize::MAX, String::new()),
-            status_cmd: (u64::MAX, String::new()),
             plugins_installed: Vec::new(),
             key_rows: Vec::new(),
             key_capture: None,
@@ -2650,7 +2698,7 @@ impl Renderer {
     }
 
     pub fn set_status(&mut self, status: StatusView) {
-        self.status = status;
+        self.status.set(status);
     }
 
     pub fn set_palette(&mut self, p: Option<PaletteView>) {
@@ -5005,11 +5053,12 @@ impl Renderer {
             // its result and how long it took
             let sizing = self.size_flash.is_some_and(|t| t.elapsed().as_secs_f32() < 1.0);
             if sizing {
-                let text = self.status_size.2.clone();
-                let tw = self.text_w(FontId::Small, &text, st_track);
-                let _ = Self::draw_text(&mut self.atlas, &mut out, FontId::Small, rx - tw, st_top, &text, TEXT_2, 1.0, st_track);
-            } else if let Some((text, mark)) = self.command_readout() {
-                let tw = self.text_w(FontId::Small, &text, st_track);
+                let text = &self.status_size.2;
+                let tw = self.text_w(FontId::Small, text, st_track);
+                let _ = Self::draw_text(&mut self.atlas, &mut out, FontId::Small, rx - tw, st_top, text, TEXT_2, 1.0, st_track);
+            } else if let Some(mark) = self.status.refresh_command() {
+                let text = &self.status.text;
+                let tw = self.text_w(FontId::Small, text, st_track);
                 let x = rx - tw;
                 if x - sicon - ig > left_end + gap
                     && let Some((c, a)) = self.status_dot(mark, self.palette.ink1)
@@ -5021,7 +5070,7 @@ impl Renderer {
                     } else {
                         QUIET
                     };
-                    let _ = Self::draw_text(&mut self.atlas, &mut out, FontId::Small, x, st_top, &text, tc, 1.0, st_track);
+                    let _ = Self::draw_text(&mut self.atlas, &mut out, FontId::Small, x, st_top, text, tc, 1.0, st_track);
                 }
             }
         }
@@ -6738,29 +6787,6 @@ impl Renderer {
         }
     }
 
-    /// the focused pane's command readout and its mark (1 running, 2 ok,
-    /// 4 failed), reformatted only when the shown text would change
-    fn command_readout(&mut self) -> Option<(String, u8)> {
-        let (key, mark) = match self.status.command {
-            CommandState::Idle => return None,
-            CommandState::Running(since) => (since.elapsed().as_secs(), 1),
-            CommandState::Finished { code, took } => {
-                let failed = code.is_some_and(|c| c != 0);
-                (took.as_millis() as u64 / 100 + (1 << 40) + if failed { 1 << 41 } else { 0 }, if failed { 4 } else { 2 })
-            }
-        };
-        if self.status_cmd.0 != key {
-            let text = match self.status.command {
-                CommandState::Running(since) => format!("running {}", fmt_duration(since.elapsed())),
-                CommandState::Finished { code: Some(c), took } if c != 0 => format!("exit {c} \u{00b7} {}", fmt_duration(took)),
-                CommandState::Finished { took, .. } => fmt_duration(took),
-                CommandState::Idle => String::new(),
-            };
-            self.status_cmd = (key, text);
-        }
-        Some((self.status_cmd.1.clone(), mark))
-    }
-
     pub fn render(&mut self, panes: &[PaneView], focused: bool, maximized: bool, bare: bool) -> Result<()> {
         // a device-lost callback fired since the last frame: rebuild the gpu now,
         // before building/uploading anything against the dead device
@@ -7251,6 +7277,30 @@ mod tests {
         clip_image_v, CursorShape, FontId, GlyphAtlas, Instance, LinkPreview, Palette, Renderer,
         Terminal, ThemeId,
     };
+
+    #[test]
+    fn command_readout_tracks_the_focused_result_not_just_a_time_bucket() {
+        use super::{CommandState, StatusBar, StatusView};
+        use std::time::Duration;
+
+        let mut bar = StatusBar::default();
+        for (code, millis, mark, text) in [
+            (Some(1), 1272, 4, "exit 1 \u{00b7} 1.3s"),
+            (Some(7), 1272, 4, "exit 7 \u{00b7} 1.3s"),
+            (Some(0), 1010, 2, "1.0s"),
+            (Some(0), 1090, 2, "1.1s"),
+            (None, 65_000, 2, "1m 05s"),
+        ] {
+            let command = CommandState::Finished { code, took: Duration::from_millis(millis) };
+            for _ in 0..2 {
+                bar.set(StatusView { command, cwd: None });
+                assert_eq!(bar.refresh_command(), Some(mark));
+                assert_eq!(bar.text, text);
+            }
+        }
+        bar.set(StatusView::default());
+        assert_eq!(bar.refresh_command(), None);
+    }
 
     #[test]
     fn blank_cells_keep_decorations_cursor_and_transient_overlays() {
