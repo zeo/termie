@@ -1231,7 +1231,8 @@ impl Grid {
 
         // join physical lines into logical lines across soft-wraps; record the
         // cursor's logical line index + character offset within it
-        let mut logical: Vec<Vec<Cell>> = Vec::new();
+        let mut logical = Vec::with_capacity(physical.len());
+        let mut total_rows = 0usize;
         let mut prompt_offsets: Vec<(usize, usize, usize, u8)> = Vec::with_capacity(prompt_rows.len());
         let mut placement_offsets: Vec<(usize, usize, Placement)> =
             Vec::with_capacity(placement_rows.len());
@@ -1263,7 +1264,14 @@ impl Grid {
                     found = true;
                 }
                 let wrapped = physical[i].wrapped;
-                cells.extend_from_slice(&physical[i].cells);
+                // Transfer the first row's buffer instead of copying every old
+                // cell. Only a soft wrap needs to append a continuation.
+                let row = std::mem::take(&mut physical[i].cells);
+                if cells.is_empty() {
+                    cells = row;
+                } else {
+                    cells.extend_from_slice(&row);
+                }
                 i += 1;
                 if !wrapped || i >= physical.len() {
                     break;
@@ -1274,39 +1282,42 @@ impl Grid {
             while cells.len() > keep && cells.last() == Some(&Cell::default()) {
                 cells.pop();
             }
-            logical.push(cells);
+            let segments = cells.len().div_ceil(new_cols).max(1);
+            total_rows += segments;
+            logical.push((cells, segments));
         }
+        drop(physical);
         if !found {
             cur_logical = logical.len().saturating_sub(1);
-            cur_offset = logical.get(cur_logical).map_or(0, Vec::len);
+            cur_offset = logical.get(cur_logical).map_or(0, |(cells, _)| cells.len());
         }
 
-        // re-split each logical line at the new width
-        let mut np: Vec<Line> = Vec::new();
+        // A narrow split can generate many more rows than fit in history.
+        // Keep the original coordinates for cursor, marks and placements,
+        // but only materialize the suffix that survives eviction.
+        let evicted = total_rows.saturating_sub(target_rows).saturating_sub(self.scrollback_limit);
+        let mut np = Vec::with_capacity(total_rows - evicted);
+        let mut next_row = 0usize;
         let mut new_cur_abs = 0usize;
         let mut new_prompts: Vec<Option<PromptMark>> = vec![None; marks.len()];
         let mut new_placements: Vec<Placement> = Vec::with_capacity(placement_offsets.len());
         let mut next_prompt = 0usize;
         let mut next_pl = 0usize;
-        for (li, cells) in logical.iter().enumerate() {
-            let start = np.len();
-            if cells.is_empty() {
-                np.push(blank_line(new_cols));
-            } else {
-                let mut j = 0;
-                while j < cells.len() {
-                    let end = (j + new_cols).min(cells.len());
-                    let mut seg: Vec<Cell> = cells[j..end].to_vec();
-                    seg.resize(new_cols, Cell::default());
-                    np.push(Line { cells: seg, wrapped: end < cells.len() });
-                    j = end;
-                }
+        for (li, (cells, segments)) in logical.into_iter().enumerate() {
+            let start = next_row;
+            next_row += segments;
+            for segment in evicted.saturating_sub(start)..segments {
+                let j = segment * new_cols;
+                let end = (j + new_cols).min(cells.len());
+                let mut seg = Vec::with_capacity(new_cols);
+                seg.extend_from_slice(&cells[j..end]);
+                seg.resize(new_cols, Cell::default());
+                np.push(Line { cells: seg, wrapped: end < cells.len() });
             }
             while let Some(&(prompt_li, offset, idx, kind)) = prompt_offsets.get(next_prompt) {
                 if prompt_li != li {
                     break;
                 }
-                let segments = np.len() - start;
                 let line = (start + (offset / new_cols).min(segments - 1)) as u64;
                 let col = (offset % new_cols).min(new_cols - 1);
                 match kind {
@@ -1328,7 +1339,6 @@ impl Grid {
                 if pl_li != li {
                     break;
                 }
-                let segments = np.len() - start;
                 new_placements.push(Placement {
                     abs_line: (start + (offset / new_cols).min(segments - 1)) as u64,
                     col: offset % new_cols,
@@ -1343,7 +1353,7 @@ impl Grid {
         if np.is_empty() {
             np.push(blank_line(new_cols));
         }
-        new_cur_abs = new_cur_abs.min(np.len() - 1);
+        new_cur_abs = new_cur_abs.saturating_sub(evicted).min(np.len() - 1);
 
         // the last `target_rows` physical lines become the live screen; rest -> scrollback
         let rows = target_rows;
@@ -1359,11 +1369,7 @@ impl Grid {
         self.cursor.wrap_pending = false;
         self.cols = new_cols;
         self.rows = rows;
-        let mut evicted = 0u64;
-        while self.scrollback.len() > self.scrollback_limit {
-            self.scrollback.pop_front();
-            evicted += 1;
-        }
+        let evicted = evicted as u64;
         self.prompts.clear();
         for m in new_prompts.into_iter().flatten().filter_map(|m| {
             Some(PromptMark {
@@ -3327,6 +3333,55 @@ mod tests {
         g.resize(5, 20);
         assert_eq!(row_text(&g, 0), "01234567890123456789");
         assert_eq!(row_text(&g, 1), "0123456789");
+    }
+
+    #[test]
+    fn reflow_keeps_the_tail_of_a_partly_evicted_logical_line() {
+        let mut g = Grid::new(4, 12);
+        g.set_scrollback_limit(1);
+        g.mark_prompt();
+        for ch in "abcdefghijklmnopqrstuvwxyz01234567".chars() {
+            g.put_char(ch);
+        }
+        g.mark_prompt();
+        g.mark_input();
+        g.place_image_at(7, 0, 9, 1, 1, 0);
+        g.place_image_at(8, 2, 1, 1, 1, 0);
+
+        // Nine segments, of which only the last three fit. The cursor,
+        // second mark and second image need the same six-row translation.
+        g.resize(2, 4);
+        assert_eq!(g.scrollback.len(), 1);
+        assert_eq!(g.selected_text((0, 0), (2, 3), false), "yz01234567");
+        assert_eq!((g.cursor.row, g.cursor.col), (1, 2));
+        assert_eq!(g.prompts.len(), 1);
+        assert_eq!((g.prompts[0].line, g.prompts[0].input), (0, Some((2, 2))));
+        assert_eq!(g.placements.len(), 1);
+        let pl = g.placements[0];
+        assert_eq!((pl.image_id, pl.abs_line, pl.col), (8, 0, 1));
+        g.scroll_view(1);
+        assert_eq!(g.line_at(0)[0].c, 'y');
+        g.resize(2, 10);
+        assert_eq!(g.view_offset, 0);
+        assert_eq!(row_text(&g, 0), "yz01234567");
+    }
+
+    #[test]
+    fn reflow_pads_partial_rows_without_retaining_oversized_buffers() {
+        let mut g = Grid::new(2, 120);
+        for _ in 0..6 {
+            for _ in 0..76 {
+                g.put_char('x');
+            }
+            g.carriage_return();
+            g.linefeed();
+        }
+        g.resize(2, 100);
+        assert_eq!(g.scrollback.len(), 5);
+        for line in g.scrollback.iter().chain(&g.lines) {
+            assert_eq!(line.capacity(), 100);
+            assert!(line[76..].iter().all(|cell| *cell == Cell::default()));
+        }
     }
 
     #[test]
