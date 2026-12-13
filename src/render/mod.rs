@@ -356,6 +356,16 @@ pub enum CommandState {
     Finished { code: Option<i32>, took: std::time::Duration },
 }
 
+/// A running badge breathes only with motion enabled. The focused command's
+/// elapsed-time readout still changes every second in reduced-motion mode.
+fn ambient_interval_ms(timer: bool, tab_status: &[u8], reduced: bool) -> Option<u64> {
+    if reduced {
+        timer.then_some(1000)
+    } else {
+        (timer || tab_status.contains(&1)).then_some(50)
+    }
+}
+
 /// the status bar's left cluster and command readout, fed by the app from the
 /// focused pane
 #[derive(Clone, Default)]
@@ -2560,14 +2570,8 @@ impl Renderer {
     /// slow ambient wakeups the idle loop still owes: the running dot's breath
     /// and the command timer. None when nothing on screen moves on its own
     pub fn ambient_wake_ms(&self) -> Option<u64> {
-        let running = self.tab_status.contains(&1) || matches!(self.status.command, CommandState::Running(_));
-        if !running {
-            None
-        } else if motion::reduced() {
-            Some(1000)
-        } else {
-            Some(50)
-        }
+        let timer = matches!(self.status.command, CommandState::Running(_));
+        ambient_interval_ms(timer, &self.tab_status, motion::reduced())
     }
 
     /// the soft cursor blink only needs frames while it fades; between fades
@@ -7215,6 +7219,20 @@ mod tests {
         clip_image_v, CursorShape, FontId, GlyphAtlas, Instance, LinkPreview, Palette, Renderer,
         Terminal, ThemeId,
     };
+
+    #[test]
+    fn static_running_badges_do_not_keep_the_command_timer_awake() {
+        use super::ambient_interval_ms;
+
+        let background = [0, 1, 2];
+        assert_eq!(ambient_interval_ms(false, &background, true), None);
+        assert_eq!(ambient_interval_ms(true, &background, true), Some(1000));
+        assert_eq!(ambient_interval_ms(false, &background, false), Some(50));
+        assert_eq!(ambient_interval_ms(true, &[], false), Some(50));
+        for reduced in [false, true] {
+            assert_eq!(ambient_interval_ms(false, &[0, 2, 3, 4], reduced), None);
+        }
+    }
 
     fn draw_backgrounds(input: &[u8], cols: usize) -> (Vec<Instance>, f32) {
         let mut term = Terminal::new(2, cols);
