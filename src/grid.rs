@@ -1617,12 +1617,25 @@ impl Grid {
     /// set the scrollback cap, trimming existing history so a lower limit
     /// takes effect immediately rather than only on the next eviction
     pub fn set_scrollback_limit(&mut self, n: usize) {
+        let lowered = n < self.scrollback_limit;
         self.scrollback_limit = n;
         while self.scrollback.len() > n {
             self.scrollback.pop_front();
         }
         self.prune_prompts();
         self.view_offset = self.view_offset.min(self.scrollback.len());
+        // Keep enough room for the surviving history, live prompt marks,
+        // and one push before eviction. Avoid reallocating for small changes.
+        if lowered {
+            let lines = n.saturating_add(1);
+            let marks = n.saturating_add(self.rows);
+            if self.scrollback.capacity() > lines.saturating_mul(2).max(512) {
+                self.scrollback.shrink_to(lines);
+            }
+            if self.prompts.capacity() > marks.saturating_mul(2).max(512) {
+                self.prompts.shrink_to(marks);
+            }
+        }
     }
 
     pub fn set_scroll_region(&mut self, top: usize, bottom: usize) {
@@ -3099,6 +3112,29 @@ mod tests {
         }
         g.clear_scrollback();
         assert_eq!((g.scrollback.capacity(), g.prompts.capacity()), small);
+    }
+
+    #[test]
+    fn lowering_history_limit_keeps_space_for_live_marks_and_the_next_eviction() {
+        let mut g = Grid::new(4, 8);
+        for _ in 0..6300 {
+            g.mark_prompt();
+            g.linefeed();
+        }
+        let old = (g.scrollback.capacity(), g.prompts.capacity());
+        g.set_scrollback_limit(200);
+        let reduced = (g.scrollback.capacity(), g.prompts.capacity());
+        assert!(reduced.0 < old.0 && reduced.1 < old.1);
+        assert_eq!(g.scrollback.len(), 200);
+        for _ in 0..500 {
+            g.mark_prompt();
+            g.linefeed();
+        }
+        assert_eq!((g.scrollback.capacity(), g.prompts.capacity()), reduced);
+        assert_eq!(g.scrollback.len(), 200);
+        g.set_scrollback_limit(0);
+        g.linefeed();
+        assert!(g.scrollback.is_empty());
     }
 
     #[test]
