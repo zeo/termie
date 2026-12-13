@@ -718,6 +718,34 @@ fn truncate_edge(s: &str, max: usize, head: bool) -> Cow<'_, str> {
     Cow::Owned(pieces.concat())
 }
 
+/// Borrow labels that fit. For clipped labels, add the ellipsis width
+/// first (including tracking) so fractional advances round the same way.
+fn fit_tracked_tail(text: &str, room: f32, advance: impl Fn(char) -> f32) -> Cow<'_, str> {
+    // Advance and tracking are non-negative, so text past the first
+    // overflowing glyph cannot affect the result.
+    let mut width = 0.0;
+    for c in text.chars() {
+        width += advance(c);
+        if width > room {
+            break;
+        }
+    }
+    if width <= room {
+        return Cow::Borrowed(text);
+    }
+    let mut used = advance('\u{2026}');
+    let mut cut = 0;
+    for c in text.chars() {
+        used += advance(c);
+        if used <= room {
+            cut += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if cut == 0 { Cow::Borrowed("\u{2026}") } else { Cow::Owned([&text[..cut], "\u{2026}"].concat()) }
+}
+
 /// Keep the same scalar-count limits as the tab painter. A single slot
 /// shows the first character, not an ellipsis. Reuse one buffer per frame.
 fn fit_tab_label<'a>(label: &'a str, maxc: usize, scratch: &'a mut String) -> &'a str {
@@ -4386,17 +4414,8 @@ impl Renderer {
     }
 
     /// `text` cut with a trailing ellipsis so it fits `room` px in `font`
-    fn fit_tail(&self, font: FontId, text: &str, room: f32, track: f32) -> String {
-        if self.text_w(font, text, track) <= room {
-            return text.to_string();
-        }
-        let mut used = self.atlas.advance(font, '\u{2026}') + track;
-        let mut cut: String = text.chars().take_while(|&c| {
-            used += self.atlas.advance(font, c) + track;
-            used <= room
-        }).collect();
-        cut.push('\u{2026}');
-        cut
+    fn fit_tail<'a>(&self, font: FontId, text: &'a str, room: f32, track: f32) -> Cow<'a, str> {
+        fit_tracked_tail(text, room, |c| self.atlas.advance(font, c) + track)
     }
 
     #[allow(non_snake_case)]
@@ -5734,20 +5753,13 @@ impl Renderer {
         let Some(pv) = self.palette_view.as_ref() else {
             return;
         };
-        let query = pv.query.clone();
+        let query = pv.query.as_str();
         // window the list around the selection so keyboard nav past the ninth
         // row scrolls instead of highlighting off-screen (fonts lists easily
         // exceed nine); clicks map back through `first` to absolute indices
         let total = pv.items.len();
         let first = palette_first(pv.selected, total);
-        let items: Vec<(String, String)> = pv
-            .items
-            .iter()
-            .enumerate()
-            .skip(first)
-            .take(9)
-            .map(|(i, label)| (label.clone(), pv.hints.get(i).cloned().unwrap_or_default()))
-            .collect();
+        let items = &pv.items[first..(first + 9).min(total)];
         let selected = pv.selected;
         let scope = pv.scope;
         let INK_0 = self.palette.ink0;
@@ -5797,7 +5809,7 @@ impl Renderer {
             let _ = Self::draw_text(&mut self.atlas, out, FontId::Chrome, qx + t(tokens::SPACE_XS), iy, hint, QUIET, 1.0, track);
             qx
         } else {
-            Self::draw_text(&mut self.atlas, out, FontId::Chrome, qx, iy, &query, TEXT_2, 1.0, track)
+            Self::draw_text(&mut self.atlas, out, FontId::Chrome, qx, iy, query, TEXT_2, 1.0, track)
         };
         Self::push_round(out, qend + t(tokens::SPACE_3XS), iy + t(tokens::SPACE_3XS), t(tokens::SPACE_2XS), chrome_h - t(tokens::SPACE_2XS), t(tokens::SPACE_3XS), PAPER, 1.0);
         Self::push_rect(out, bx + hair, by + row_h, bw - hair * 2.0, hair, RULE_2, 0.7);
@@ -5809,10 +5821,11 @@ impl Renderer {
                 "fonts" => "fonts",
                 _ => "commands",
             };
-            let msg = format!("No {noun} match \"{}\"", truncate_tail(&query, 32));
+            let msg = format!("No {noun} match \"{}\"", truncate_tail(query, 32));
             let _ = Self::draw_text(&mut self.atlas, out, FontId::Chrome, bx + pad, ty, &msg, QUIET, 1.0, track);
         }
-        for (idx, (lbl, hint)) in items.iter().enumerate() {
+        for (idx, lbl) in items.iter().enumerate() {
+            let hint = pv.hints.get(first + idx).map_or("", String::as_str);
             let ry = by + row_h * (idx as f32 + 1.0) + t(tokens::SPACE_XS);
             let is_sel = first + idx == selected;
             if is_sel {
@@ -6490,7 +6503,7 @@ impl Renderer {
             let _ = Self::draw_text(&mut self.atlas, out, FontId::Label, cx + mark, ly, chip, chip_fg, 1.0, 0.0);
             // line 2: description (truncated to the card width)
             let l2 = (l1 + line).round();
-            let desc = if r.desc.is_empty() { "no description".to_string() } else { self.fit_tail(FontId::Label, &r.desc, col_w - 2.0 * pad, 0.0) };
+            let desc = if r.desc.is_empty() { Cow::Borrowed("no description") } else { self.fit_tail(FontId::Label, &r.desc, col_w - 2.0 * pad, 0.0) };
             let _ = Self::draw_text(&mut self.atlas, out, FontId::Label, inner, l2, &desc, QUIET, 1.0, 0.0);
             // line 3: permission badges, or a note when there are none
             let l3 = (l2 + line).round();
@@ -7274,6 +7287,34 @@ mod tests {
         clip_image_v, CursorShape, FontId, GlyphAtlas, Instance, LinkPreview, Palette, Renderer,
         Terminal, ThemeId,
     };
+
+    #[test]
+    fn tracked_labels_borrow_or_clip_at_the_pixel_boundary() {
+        use super::fit_tracked_tail;
+        use std::borrow::Cow;
+
+        let advance = |c| match c {
+            '目' | '🌐' => 2.5,
+            '\u{2026}' => 1.5,
+            _ => 1.25,
+        };
+        let text = "a目🌐z";
+        assert!(matches!(fit_tracked_tail(text, 7.5, advance), Cow::Borrowed(s) if s == text));
+        assert_eq!(fit_tracked_tail(text, 5.25, advance), "a目\u{2026}");
+        assert_eq!(fit_tracked_tail(text, 5.24, advance), "a\u{2026}");
+        assert_eq!(fit_tracked_tail(text, 0.0, advance), "\u{2026}");
+        assert_eq!(fit_tracked_tail("", 0.0, advance), "");
+
+        // A narrow field needn't measure the off-screen tail of a long label.
+        let calls = std::cell::Cell::new(0);
+        let text = "a".repeat(4096);
+        let shown = fit_tracked_tail(&text, 3.0, |_| {
+            calls.set(calls.get() + 1);
+            1.0
+        });
+        assert_eq!(shown, "aa\u{2026}");
+        assert!(calls.get() <= 8);
+    }
 
     #[test]
     fn clipped_labels_borrow_or_keep_the_requested_unicode_edge() {
