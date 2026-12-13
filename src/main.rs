@@ -4269,11 +4269,13 @@ fn saved_buffer_tail(text: &str, max_bytes: usize) -> &str {
 fn restorable_vt(saved: &str) -> String {
     let mut out = String::with_capacity(saved.len());
     let mut chars = saved.chars().peekable();
+    let mut params = String::new();
     while let Some(c) = chars.next() {
         match c {
             '\x1b' => match chars.next() {
                 Some('[') => {
-                    let params: String = std::iter::from_fn(|| chars.next_if(|c| matches!(c, ' '..='?'))).collect();
+                    params.clear();
+                    params.extend(std::iter::from_fn(|| chars.next_if(|c| matches!(c, ' '..='?'))));
                     let sgr = params.chars().all(|c| c.is_ascii_digit() || matches!(c, ';' | ':'));
                     if chars.next() == Some('m') && sgr {
                         out.push_str("\x1b[");
@@ -15664,6 +15666,9 @@ mod tests {
     fn restored_buffers_keep_only_text_and_pens() {
         let saved = "\x1b[0;1;38:2:1:2:3mok\x1b[0m\r\n\x1b]52;c;ZWNobyBoaQ==\x07\x1b[6n\x1b[2J\x1bc\x1b[?1049h\x07\u{9b}6n\ttab\x1b]0;t\x1b\\end\r\n";
         assert_eq!(restorable_vt(saved), "\x1b[0;1;38:2:1:2:3mok\x1b[0m\r\n6ntabend\r\n");
+
+        let mixed = "\x1b[31mred\x1b[?25l\x1b[?m\x1b[mplain\x1b[0;38:5:231mx\x1b[123";
+        assert_eq!(restorable_vt(mixed), "\x1b[31mred\x1b[mplain\x1b[0;38:5:231mx");
     }
 
     #[test]
