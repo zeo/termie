@@ -4243,17 +4243,23 @@ fn save_buffer(dir: &Path, pane: &Pane) -> Option<String> {
     }
     let text = pane.term.grid.to_vt(MAX_RESTORED_LINES);
     // every line starts from a reset pen, so cutting at a line break stays valid
-    let cut = text.len().saturating_sub(MAX_BUFFER_BYTES);
-    let text = match cut {
-        0 => &text[..],
-        _ => text[cut..].find('\n').map_or("", |i| &text[cut + i + 1..]),
-    };
+    let text = saved_buffer_tail(&text, MAX_BUFFER_BYTES);
     if text.is_empty() {
         return None;
     }
     let name = format!("{}.vt", pane.id);
     std::fs::write(dir.join(&name), text).ok()?;
     Some(name)
+}
+
+fn saved_buffer_tail(text: &str, max_bytes: usize) -> &str {
+    let cut = text.len().saturating_sub(max_bytes);
+    if cut == 0 {
+        return text;
+    }
+    // A byte limit can land inside a multi-byte character. Slice the string
+    // only after finding a newline, which ends at a UTF-8 boundary.
+    text.as_bytes()[cut..].iter().position(|&b| b == b'\n').map_or("", |i| &text[cut + i + 1..])
 }
 
 /// a saved buffer reduced to text, line breaks and sgr pens, so a tampered
@@ -15623,6 +15629,15 @@ mod tests {
     }
     fn leaf(id: usize) -> Node {
         Node::Leaf(tp(id))
+    }
+
+    #[test]
+    fn saved_buffer_limit_can_split_a_utf8_character() {
+        let text = "a\u{1f30d}b\r\nnext\r\n";
+        assert_eq!(saved_buffer_tail(text, text.len()), text);
+        assert_eq!(saved_buffer_tail(text, text.len() - 2), "next\r\n");
+        assert_eq!(saved_buffer_tail(text, 3), "");
+        assert_eq!(saved_buffer_tail(text, 0), "");
     }
 
     #[test]
