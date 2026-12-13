@@ -816,7 +816,7 @@ impl Grid {
                         return false;
                     }
                     match_budget -= needle.len();
-                    if text[start..start + needle.len()] == needle[..] {
+                    if text[start] == needle[0] && text[start..start + needle.len()] == needle[..] {
                         if out.len() == limit {
                             truncated = true;
                             return false;
@@ -3576,6 +3576,19 @@ mod tests {
         );
         assert!(regex_hits.truncated);
         assert!(!regex_hits.budget_exhausted);
+    }
+
+    #[test]
+    fn search_charges_rejected_starts_to_the_work_budget() {
+        let mut g = Grid::new(1, 6);
+        for c in "abcdef".chars() {
+            g.put_char(c);
+        }
+        // Each candidate still costs the full needle, even on a prefix miss.
+        let found = g.search_limited("ab", true, 6, 10);
+        assert!(found.budget_exhausted);
+        assert!(found.hits.is_empty());
+        assert_eq!(g.search_limited("ab", true, 10, 10).hits, vec![hit(0, 0, 0, 2)]);
     }
 
     #[test]

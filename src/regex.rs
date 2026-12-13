@@ -66,7 +66,7 @@ pub struct RegexMatches {
 
 /// one-to-one case folding, identical to the plain find's
 pub fn fold(c: char) -> char {
-    c.to_lowercase().next().unwrap_or(c)
+    if c.is_ascii() { c.to_ascii_lowercase() } else { c.to_lowercase().next().unwrap_or(c) }
 }
 
 fn norm(case: bool, c: char) -> char {
@@ -416,6 +416,13 @@ mod tests {
         assert_eq!(find("F[a-z]+"), vec![(0, 3)]);
         assert_eq!(find("\\w+"), vec![(0, 3), (4, 7), (8, 11)]);
         assert_eq!(all("\\w+", "Foo foo"), vec![(0, 3), (4, 7)]);
+    }
+
+    #[test]
+    fn folding_keeps_one_character_per_cell() {
+        for c in ('\0'..='\u{7f}').chain(['İ', 'ẞ', '猫']) {
+            assert_eq!(fold(c), c.to_lowercase().next().unwrap());
+        }
     }
 
     #[test]
