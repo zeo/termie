@@ -19,8 +19,14 @@ pub struct SearchMatches {
 /// an sgr pen as the parameters and final byte of a CSI ("0;1;38:2:255:0:0m"),
 /// with colon subparams for extended color and underline style
 pub fn sgr_pen(fg: Color, bg: Color, a: &Attrs) -> String {
+    let mut s = String::new();
+    append_sgr_pen(&mut s, fg, bg, a);
+    s
+}
+
+fn append_sgr_pen(s: &mut String, fg: Color, bg: Color, a: &Attrs) {
     use std::fmt::Write;
-    let mut s = String::from("0");
+    s.push('0');
     for (on, code) in [
         (a.bold(), 1),
         (a.dim(), 2),
@@ -56,7 +62,6 @@ pub fn sgr_pen(fg: Color, bg: Color, a: &Attrs) -> String {
     color(48, bg);
     color(58, a.ul);
     s.push('m');
-    s
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1058,20 +1063,31 @@ impl Grid {
             .rev()
             .find(|&i| !self.line_at_global(i).iter().all(blank))
             .map_or(0, |i| i + 1);
-        let reset = sgr_pen(Color::Default, Color::DefaultBg, &Attrs::default());
+        let default = (Color::Default, Color::DefaultBg, Attrs::default());
+        let reset = sgr_pen(default.0, default.1, &default.2);
+        let mut pen = String::new();
+        let mut next = String::new();
         let mut out = String::new();
         for i in used.saturating_sub(max_lines)..used {
             let line = self.line_at_global(i);
             let end = if line.wrapped { line.len() } else { line.iter().rposition(|c| !blank(c)).map_or(0, |e| e + 1) };
-            let mut pen = reset.clone();
+            let mut style = default;
+            pen.clone_from(&reset);
             for cell in line[..end].iter().filter(|c| c.c != '\0') {
                 let mut attrs = cell.attrs;
                 attrs.set_hidden(false);
-                let next = sgr_pen(cell.fg, cell.bg, &attrs);
-                if next != pen {
-                    out.push_str("\x1b[");
-                    out.push_str(&next);
-                    pen = next;
+                // Format once per style run, reusing both buffers across rows.
+                // Distinct default colors can encode the same SGR sequence.
+                let key = (cell.fg, cell.bg, attrs);
+                if key != style {
+                    style = key;
+                    next.clear();
+                    append_sgr_pen(&mut next, cell.fg, cell.bg, &attrs);
+                    if next != pen {
+                        out.push_str("\x1b[");
+                        out.push_str(&next);
+                        std::mem::swap(&mut pen, &mut next);
+                    }
                 }
                 match cell.cluster {
                     _ if cell.attrs.hidden() => out.push(' '),
@@ -3309,6 +3325,23 @@ mod tests {
 
     fn row_text(g: &Grid, r: usize) -> String {
         g.lines[r].iter().map(|c| c.c).collect::<String>().trim_end().to_string()
+    }
+
+    #[test]
+    fn saved_pens_coalesce_equal_encodings_and_reset_on_each_row() {
+        let mut g = Grid::new(2, 8);
+        for c in "abcd".chars() {
+            g.put_char(c);
+        }
+        g.lines[0][1].fg = Color::DefaultBg;
+        g.lines[0][2].fg = Color::Indexed(2);
+        g.lines[0][3].fg = Color::Indexed(2);
+        g.lines[0][3].attrs.set_hidden(true);
+        g.lines[0][4].c = 'e';
+        g.lines[0][4].fg = Color::Indexed(2);
+        g.lines[1][0].c = 'f';
+        g.lines[1][0].fg = Color::Indexed(2);
+        assert_eq!(g.to_vt(2), "ab\x1b[0;32mc e\x1b[0m\r\n\x1b[0;32mf\x1b[0m\r\n");
     }
 
     #[test]
