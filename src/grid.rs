@@ -236,6 +236,16 @@ pub struct Line {
 }
 
 impl Line {
+    fn reset_blank(&mut self) {
+        // Group the 24-byte cells into wider stores on long rows.
+        let (pairs, tail) = self.cells.as_chunks_mut::<2>();
+        for pair in pairs {
+            *pair = [Cell::default(); 2];
+        }
+        tail.fill(Cell::default());
+        self.wrapped = false;
+    }
+
     fn last_text_col(&self) -> Option<usize> {
         self.iter().rposition(|cell| cell.cluster != 0 || !matches!(cell.c, ' ' | '\0'))
     }
@@ -333,8 +343,7 @@ fn blank_line(cols: usize) -> Line {
 fn blank_rows(lines: &mut [Line], cols: usize) {
     for line in lines {
         if line.len() == cols && line.capacity() == cols {
-            line.cells.fill(Cell::default());
-            line.wrapped = false;
+            line.reset_blank();
         } else {
             *line = blank_line(cols);
         }
@@ -1855,28 +1864,38 @@ impl Grid {
     }
 
     pub fn scroll_up(&mut self, n: usize) {
-        let n = n.min(self.region_bottom - self.region_top + 1);
-        for _ in 0..n {
-            let removed = self.lines.remove(self.region_top);
-            let mut blank = if self.region_top == 0 {
-                self.push_scrollback(removed)
-                    .unwrap_or_else(|| blank_line(self.cols))
-            } else {
-                removed
+        let region = &mut self.lines[self.region_top..=self.region_bottom];
+        let n = n.min(region.len());
+        // Move only the region once. The displaced rows land at its end
+        // in the order they must enter scrollback.
+        region.rotate_left(n);
+        if self.region_top != 0 {
+            let start = region.len() - n;
+            for line in &mut region[start..] {
+                line.reset_blank();
+            }
+            return;
+        }
+        for i in self.region_bottom + 1 - n..=self.region_bottom {
+            // The empty placeholder allocates nothing while we move the row.
+            let removed = std::mem::replace(&mut self.lines[i], blank_line(0));
+            self.lines[i] = match self.push_scrollback(removed) {
+                // Alt-screen history can retain a previous width across resize.
+                Some(mut line) if line.len() == self.cols => {
+                    line.reset_blank();
+                    line
+                }
+                _ => blank_line(self.cols),
             };
-            blank.cells.fill(Cell::default());
-            blank.wrapped = false;
-            self.lines.insert(self.region_bottom, blank);
         }
     }
 
     pub fn scroll_down(&mut self, n: usize) {
-        let n = n.min(self.region_bottom - self.region_top + 1);
-        for _ in 0..n {
-            let mut blank = self.lines.remove(self.region_bottom);
-            blank.cells.fill(Cell::default());
-            blank.wrapped = false;
-            self.lines.insert(self.region_top, blank);
+        let region = &mut self.lines[self.region_top..=self.region_bottom];
+        let n = n.min(region.len());
+        region.rotate_right(n);
+        for line in &mut region[..n] {
+            line.reset_blank();
         }
     }
 
@@ -2489,6 +2508,72 @@ mod tests {
         g.delete_lines(1);
         assert_eq!(g.lines[1], blank_line(8));
         assert_eq!(g.lines[1].capacity(), 8);
+    }
+
+    #[test]
+    fn scrolling_resets_only_evicted_alt_rows_to_the_current_width() {
+        for (old, new) in [(8, 14), (14, 8)] {
+            let mut g = Grid::new(4, old);
+            g.is_alt = true;
+            g.set_scrollback_limit(2);
+            g.lines[0][0].c = 'a';
+            g.lines[1][0].c = 'b';
+            g.lines[0].wrapped = true;
+            g.scroll_up(2);
+            g.resize(4, new);
+
+            let blank = blank_line(new);
+            g.scroll_up(1);
+            assert_eq!(g.lines[3], blank);
+            assert_eq!(g.scrollback[0].len(), old);
+            assert_eq!(g.scrollback[0][0].c, 'b');
+            g.scroll_up(2);
+            assert!(g.lines.iter().all(|l| *l == blank));
+        }
+    }
+
+    #[test]
+    fn bulk_scroll_moves_only_the_region_and_retains_history_order() {
+        for top in [0, 1] {
+            for up in [false, true] {
+                for n in [0, 1, 3, 5, 9] {
+                    let mut g = Grid::new(7, 9);
+                    g.set_scrollback_limit(2);
+                    g.set_scroll_region(top, 5);
+                    g.goto(3, 2);
+                    g.cursor.bg = Color::Indexed(4);
+                    for (i, line) in g.lines.iter_mut().enumerate() {
+                        line[0].c = (b'a' + i as u8) as char;
+                        line.wrapped = true;
+                    }
+                    let mut expected = g.lines.clone();
+                    let mut history = VecDeque::new();
+                    for _ in 0..n.min(6 - top) {
+                        if up {
+                            let old = expected.remove(top);
+                            if top == 0 {
+                                history.push_back(old);
+                                if history.len() > 2 {
+                                    history.pop_front();
+                                }
+                            }
+                            expected.insert(5, blank_line(9));
+                        } else {
+                            expected.remove(5);
+                            expected.insert(top, blank_line(9));
+                        }
+                    }
+                    if up {
+                        g.scroll_up(n);
+                    } else {
+                        g.scroll_down(n);
+                    }
+                    assert_eq!(g.lines, expected);
+                    assert_eq!(g.scrollback, history);
+                    assert_eq!((g.cursor.row, g.cursor.col), (3, 2));
+                }
+            }
+        }
     }
 
     #[test]
