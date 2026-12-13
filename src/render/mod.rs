@@ -1663,9 +1663,9 @@ impl Renderer {
         self.atlas_gpu_dim = self.atlas.dim;
         // re-upload the warm cpu glyph bitmaps onto the fresh textures
         self.atlas.dirty = true;
-        self.atlas.dirty_y = None;
+        self.atlas.dirty_rect = None;
         self.atlas.color_dirty = true;
-        self.atlas.color_dirty_y = None;
+        self.atlas.color_dirty_rect = None;
         self.device_lost.store(false, Ordering::SeqCst);
         log::info!("gpu device recreated");
         Ok(())
@@ -3290,10 +3290,45 @@ impl Renderer {
         Hit::Content
     }
 
+    /// Upload the changed texels directly from the CPU shelf, keeping its stride.
+    fn write_atlas_rect(
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+        data: &[u8],
+        dim: u32,
+        bpp: u32,
+        rect: Option<atlas::DirtyRect>,
+    ) {
+        let pitch = dim * bpp;
+        let rows = data.len() as u32 / pitch;
+        let Some((r, range)) = atlas::DirtyRect::source(rect, dim, rows, bpp) else {
+            return;
+        };
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: r.x0, y: r.y0, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &data[range],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(pitch),
+                rows_per_image: Some(r.y1 - r.y0),
+            },
+            wgpu::Extent3d {
+                width: r.x1 - r.x0,
+                height: r.y1 - r.y0,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
     fn upload_atlas(&mut self) {
         // the atlas grew (1024 -> 2048): recreate the gpu textures + bind group
         // at the new dim before uploading. repack_at already flagged a full
-        // re-upload, so the bands below repopulate the fresh textures this call
+        // re-upload, so the writes below repopulate the fresh textures this call
         if self.atlas.dim != self.atlas_gpu_dim {
             let (at, ct, bg) = make_atlas_bind_group(
                 &self.device,
@@ -3309,68 +3344,17 @@ impl Renderer {
             self.atlas_gpu_dim = self.atlas.dim;
         }
         let dim = self.atlas.dim;
-        // upload only the row band that changed; a freshly repacked atlas has no
-        // band and uploads all backed rows. width is the full atlas width (R8, so
-        // bytes_per_row == dim, already 256-aligned for dim=1024)
         if self.atlas.dirty {
-            let rows = self.atlas.data.len() as u32 / dim;
-            let (y0, y1) = self.atlas.dirty_y.unwrap_or((0, rows));
-            let (y0, y1) = (y0.min(rows), y1.min(rows));
-            if y1 > y0 {
-                let off = (y0 * dim) as usize;
-                let end = (y1 * dim) as usize;
-                self.queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self.atlas_texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d { x: 0, y: y0, z: 0 },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    &self.atlas.data[off..end],
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(dim),
-                        rows_per_image: Some(y1 - y0),
-                    },
-                    wgpu::Extent3d {
-                        width: dim,
-                        height: y1 - y0,
-                        depth_or_array_layers: 1,
-                    },
-                );
-            }
+            Self::write_atlas_rect(
+                &self.queue, &self.atlas_texture, &self.atlas.data, dim, 1, self.atlas.dirty_rect,
+            );
             self.atlas.dirty = false;
-            self.atlas.dirty_y = None;
+            self.atlas.dirty_rect = None;
         }
-        // the color (emoji) atlas uploads independently; RGBA so bytes_per_row
-        // is dim*4 (4096 for dim=1024, still 256-aligned)
         if self.atlas.color_dirty {
-            let rows = self.atlas.color_data.len() as u32 / (dim * 4);
-            let (y0, y1) = self.atlas.color_dirty_y.unwrap_or((0, rows));
-            let (y0, y1) = (y0.min(rows), y1.min(rows));
-            if y1 > y0 {
-                let off = (y0 * dim * 4) as usize;
-                let end = (y1 * dim * 4) as usize;
-                self.queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self.color_texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d { x: 0, y: y0, z: 0 },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    &self.atlas.color_data[off..end],
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(dim * 4),
-                        rows_per_image: Some(y1 - y0),
-                    },
-                    wgpu::Extent3d {
-                        width: dim,
-                        height: y1 - y0,
-                        depth_or_array_layers: 1,
-                    },
-                );
-            }
+            Self::write_atlas_rect(
+                &self.queue, &self.color_texture, &self.atlas.color_data, dim, 4, self.atlas.color_dirty_rect,
+            );
             self.atlas.finish_color_upload();
         }
     }
@@ -8055,7 +8039,7 @@ mod gpu_tests {
         let color = r.render_rgba(&[], false, false, true).unwrap();
         assert!(plain != color);
         r.atlas.color_dirty = true;
-        r.atlas.color_dirty_y = None;
+        r.atlas.color_dirty_rect = None;
         assert!(r.render_rgba(&[], false, false, true).unwrap() == color);
 
         // A 1024-wide image plus padding forces a grow. The full-upload

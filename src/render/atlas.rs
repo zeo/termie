@@ -138,6 +138,55 @@ impl Shelf {
     }
 }
 
+/// Half-open bounds of the glyphs packed since the last texture write.
+/// A dirty shelf with no bounds needs a full refresh (repack/device reset).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DirtyRect {
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+}
+
+impl DirtyRect {
+    fn mark(dirty: &mut bool, rect: &mut Option<Self>, x: u32, y: u32, w: u32, h: u32) {
+        if !*dirty {
+            *rect = Some(Self { x0: x, y0: y, x1: x + w, y1: y + h });
+            *dirty = true;
+        } else if let Some(r) = rect {
+            r.x0 = r.x0.min(x);
+            r.y0 = r.y0.min(y);
+            r.x1 = r.x1.max(x + w);
+            r.y1 = r.y1.max(y + h);
+        }
+    }
+
+    /// Keep the full shelf stride between rows but stop the byte slice
+    /// at the last changed texel, not the end of the last row.
+    pub(super) fn source(
+        rect: Option<Self>,
+        dim: u32,
+        rows: u32,
+        bpp: u32,
+    ) -> Option<(Self, std::ops::Range<usize>)> {
+        let mut r = rect.unwrap_or(Self { x0: 0, y0: 0, x1: dim, y1: rows });
+        r.x1 = r.x1.min(dim);
+        r.y1 = r.y1.min(rows);
+        if r.x1 <= r.x0 || r.y1 <= r.y0 {
+            return None;
+        }
+        // Near-full writes gain little from clipping. Keep the contiguous
+        // row copy instead of making the backend repack almost every texel.
+        if r.x1 - r.x0 >= dim - dim / 8 {
+            r.x0 = 0;
+            r.x1 = dim;
+        }
+        let start = ((r.y0 * dim + r.x0) * bpp) as usize;
+        let end = (((r.y1 - 1) * dim + r.x1) * bpp) as usize;
+        Some((r, start..end))
+    }
+}
+
 pub struct GlyphAtlas {
     pub font_system: FontSystem,
     swash: SwashCache,
@@ -158,13 +207,11 @@ pub struct GlyphAtlas {
     pub data: Vec<u8>,
     pub dim: u32,
     pub dirty: bool,
-    /// row band [y0, y1) needing GPU re-upload; None while dirty means upload
-    /// all backed rows (used after a full repack/reconfigure)
-    pub dirty_y: Option<(u32, u32)>,
+    pub(super) dirty_rect: Option<DirtyRect>,
     /// Independent RGBA shelf, empty until a color glyph or image is packed.
     pub color_data: Vec<u8>,
     pub color_dirty: bool,
-    pub color_dirty_y: Option<(u32, u32)>,
+    pub(super) color_dirty_rect: Option<DirtyRect>,
     mono_shelf: Shelf,
     color_shelf: Shelf,
     /// whether system fonts have been scanned into the db yet (lazy)
@@ -241,10 +288,10 @@ impl GlyphAtlas {
             data: Vec::new(),
             dim: 1024,
             dirty: true,
-            dirty_y: None,
+            dirty_rect: None,
             color_data: Vec::new(),
             color_dirty: false,
-            color_dirty_y: None,
+            color_dirty_rect: None,
             mono_shelf: Shelf::new(),
             color_shelf: Shelf::new(),
             system_loaded: false,
@@ -399,22 +446,16 @@ impl GlyphAtlas {
         self.cache.retain(|_, v| v.is_some());
         if self.cache.len() != before {
             self.dirty = true;
-            self.dirty_y = None;
+            self.dirty_rect = None;
         }
     }
 
-    /// extend the pending upload band to cover rows [y0, y1); a full upload
-    /// already queued (dirty with no band) is left as a full upload
-    fn mark_dirty_rows(&mut self, y0: u32, y1: u32) {
-        if self.dirty && self.dirty_y.is_none() {
-            // full upload already pending — keep it
-        } else {
-            self.dirty_y = Some(match self.dirty_y {
-                Some((a, b)) => (a.min(y0), b.max(y1)),
-                None => (y0, y1),
-            });
-        }
-        self.dirty = true;
+    fn mark_mono_dirty(&mut self, x: u32, y: u32, w: u32, h: u32) {
+        DirtyRect::mark(&mut self.dirty, &mut self.dirty_rect, x, y, w, h);
+    }
+
+    fn mark_color_dirty(&mut self, x: u32, y: u32, w: u32, h: u32) {
+        DirtyRect::mark(&mut self.color_dirty, &mut self.color_dirty_rect, x, y, w, h);
     }
 
     /// re-measure for new sizes/family and reset the glyph cache, REUSING the
@@ -473,9 +514,9 @@ impl GlyphAtlas {
         self.mono_shelf = Shelf::new();
         self.color_shelf = Shelf::new();
         self.dirty = true;
-        self.dirty_y = None;
+        self.dirty_rect = None;
         self.color_dirty = true;
-        self.color_dirty_y = None;
+        self.color_dirty_rect = None;
     }
 
     fn measure_all(&mut self) {
@@ -600,7 +641,7 @@ impl GlyphAtlas {
                 let src = (row * cw) as usize;
                 self.data[dst..dst + cw as usize].copy_from_slice(&cov[src..src + cw as usize]);
             }
-            self.mark_dirty_rows(y, y + ch);
+            self.mark_mono_dirty(x, y, cw, ch);
             let d = self.dim as f32;
             return RasterOutcome::Glyph(AtlasGlyph {
                 uv_min: [x as f32 / d, y as f32 / d],
@@ -670,14 +711,14 @@ impl GlyphAtlas {
                 let n = (w * 4) as usize;
                 self.color_data[dst..dst + n].copy_from_slice(&pixels[src..src + n]);
             }
-            self.mark_color_dirty(y, y + h);
+            self.mark_color_dirty(x, y, w, h);
         } else {
             for row in 0..h {
                 let dst = ((y + row) * self.dim + x) as usize;
                 let src = (row * w) as usize;
                 self.data[dst..dst + w as usize].copy_from_slice(&pixels[src..src + w as usize]);
             }
-            self.mark_dirty_rows(y, y + h);
+            self.mark_mono_dirty(x, y, w, h);
         }
 
         let d = self.dim as f32;
@@ -910,7 +951,7 @@ impl GlyphAtlas {
             let src = (row * cw) as usize;
             self.data[dst..dst + cw as usize].copy_from_slice(&canvas[src..src + cw as usize]);
         }
-        self.mark_dirty_rows(y, y + ch);
+        self.mark_mono_dirty(x, y, cw, ch);
         let d = self.dim as f32;
         RasterOutcome::Glyph(AtlasGlyph {
             uv_min: [x as f32 / d, y as f32 / d],
@@ -994,7 +1035,7 @@ impl GlyphAtlas {
                     let n = (w * 4) as usize;
                     self.color_data[dst..dst + n].copy_from_slice(&pixels[src..src + n]);
                 }
-                self.mark_color_dirty(y, y + h);
+                self.mark_color_dirty(x, y, w, h);
                 let d = self.dim as f32;
                 return RasterOutcome::Glyph(AtlasGlyph {
                     uv_min: [x as f32 / d, y as f32 / d],
@@ -1061,7 +1102,7 @@ impl GlyphAtlas {
             let src = (row * cw) as usize;
             self.data[dst..dst + cw as usize].copy_from_slice(&canvas[src..src + cw as usize]);
         }
-        self.mark_dirty_rows(y, y + ch);
+        self.mark_mono_dirty(x, y, cw, ch);
         let d = self.dim as f32;
         RasterOutcome::Glyph(AtlasGlyph {
             uv_min: [x as f32 / d, y as f32 / d],
@@ -1158,7 +1199,7 @@ impl GlyphAtlas {
             self.color_data[dst..dst + (w * 4) as usize]
                 .copy_from_slice(&rgba[src..src + (w * 4) as usize]);
         }
-        self.mark_color_dirty(y, y + h);
+        self.mark_color_dirty(x, y, w, h);
         let d = self.dim as f32;
         ImagePack::Ok(AtlasGlyph {
             uv_min: [x as f32 / d, y as f32 / d],
@@ -1175,21 +1216,10 @@ impl GlyphAtlas {
     /// that upload is queued, an unused color shelf needs no backing at all.
     pub fn finish_color_upload(&mut self) {
         self.color_dirty = false;
-        self.color_dirty_y = None;
+        self.color_dirty_rect = None;
         if self.color_shelf == Shelf::new() {
             self.color_data = Vec::new();
         }
-    }
-
-    /// extend the color atlas's pending-upload band, mirroring mark_dirty_rows
-    fn mark_color_dirty(&mut self, y0: u32, y1: u32) {
-        if !(self.color_dirty && self.color_dirty_y.is_none()) {
-            self.color_dirty_y = Some(match self.color_dirty_y {
-                Some((a, b)) => (a.min(y0), b.max(y1)),
-                None => (y0, y1),
-            });
-        }
-        self.color_dirty = true;
     }
 
     /// a chrome icon as a coverage glyph `size` px square, drawn like any
@@ -1213,7 +1243,7 @@ impl GlyphAtlas {
             let src = (row * size) as usize;
             self.data[dst..dst + size as usize].copy_from_slice(&pixels[src..src + size as usize]);
         }
-        self.mark_dirty_rows(y, y + size);
+        self.mark_mono_dirty(x, y, size, size);
         let d = self.dim as f32;
         let g = AtlasGlyph {
             uv_min: [x as f32 / d, y as f32 / d],
@@ -1422,6 +1452,42 @@ mod tests {
     }
 
     #[test]
+    fn dirty_rect_unions_changes_without_narrowing_a_full_refresh() {
+        let mut dirty = false;
+        let mut bounds = None;
+        DirtyRect::mark(&mut dirty, &mut bounds, 12, 4, 8, 14);
+        assert!(dirty);
+        DirtyRect::mark(&mut dirty, &mut bounds, 25, 2, 4, 7);
+        DirtyRect::mark(&mut dirty, &mut bounds, 1, 21, 12, 6);
+        assert_eq!(bounds, Some(DirtyRect { x0: 1, y0: 2, x1: 29, y1: 27 }));
+
+        bounds = None;
+        DirtyRect::mark(&mut dirty, &mut bounds, 90, 40, 8, 9);
+        assert!(bounds.is_none());
+        assert!(dirty);
+    }
+
+    #[test]
+    fn dirty_rect_uses_full_stride_and_a_short_final_row() {
+        let bounds = DirtyRect { x0: 3, y0: 2, x1: 9, y1: 5 };
+        let (_, mono) = DirtyRect::source(Some(bounds), 16, 5, 1).unwrap();
+        assert_eq!(mono, 35..73);
+        let (_, color) = DirtyRect::source(Some(bounds), 16, 5, 4).unwrap();
+        assert_eq!(color, 140..292);
+
+        let (clipped, single) = DirtyRect::source(Some(bounds), 16, 3, 1).unwrap();
+        assert_eq!(clipped.y1, 3);
+        assert_eq!(single, 35..41);
+        assert!(DirtyRect::source(Some(bounds), 16, 2, 1).is_none());
+        assert!(DirtyRect::source(None, 16, 0, 4).is_none());
+        assert_eq!(DirtyRect::source(None, 16, 4, 4).unwrap().1, 0..256);
+
+        let wide = DirtyRect { x0: 1, y0: 1, x1: 15, y1: 3 };
+        let (r, range) = DirtyRect::source(Some(wide), 16, 4, 1).unwrap();
+        assert_eq!((r.x0, r.x1, range), (0, 16, 16..48));
+    }
+
+    #[test]
     fn font_features_change_the_shaped_glyph() {
         let mut atlas = GlyphAtlas::new(16.0, 13.0, 1.0, None, 1.32);
         let m = atlas.metrics(FontId::Content);
@@ -1531,7 +1597,7 @@ mod tests {
         atlas.repack_at(atlas.dim);
         assert_eq!(atlas.color_data.len(), len);
         assert!(atlas.color_data.iter().all(|&b| b == 0));
-        assert!(atlas.color_dirty && atlas.color_dirty_y.is_none());
+        assert!(atlas.color_dirty && atlas.color_dirty_rect.is_none());
         atlas.finish_color_upload();
         assert_eq!(atlas.color_data.capacity(), 0);
         assert!(atlas.get_image(1, &rgba, 1, 1).is_some());
@@ -1635,7 +1701,7 @@ mod tests {
         assert!(atlas.data.is_empty() && atlas.color_data.is_empty());
         assert_eq!(atlas.mono_shelf, Shelf::new());
         assert_eq!(atlas.color_shelf, Shelf::new());
-        assert!(atlas.dirty && atlas.dirty_y.is_none(), "grow must flag a full re-upload");
+        assert!(atlas.dirty && atlas.dirty_rect.is_none(), "grow must flag a full re-upload");
         let side = atlas.dim - 2 * PAD;
         assert!(atlas.alloc_mono(side, side).is_some());
         assert!(atlas.alloc_color(side, side).is_some());
