@@ -5,6 +5,9 @@ use crate::color::Color;
 
 const MAX_LINKS: usize = 4096;
 const MAX_LINK_BYTES: usize = 4096;
+const LINEAR_LINKS: usize = 32;
+// ID 0 is the sentinel; keep the first three targets on the direct path.
+const FIRST_INDEXED_LINK: usize = 4;
 const MAX_SEARCH_MATCHES: usize = 100_000;
 const MAX_SEARCH_WORK: usize = 4_000_000;
 const MAX_SEARCH_RUN_CHARS: usize = 65_536;
@@ -276,6 +279,61 @@ fn word_class_at(line: &Line, col: usize) -> u8 {
     }
 }
 
+/// Larger OSC 8 tables use randomized hashing for external text. Slots
+/// hold only IDs: the target stays in the append-only table, exactly once.
+#[derive(Default)]
+struct LinkIndex {
+    hash: std::collections::hash_map::RandomState,
+    ids: Vec<u16>,
+    // Avoid rehashing a repeated target or alternating pair.
+    recent: [u16; 2],
+}
+
+impl LinkIndex {
+    fn slot(&self, links: &[Box<str>], uri: &str) -> usize {
+        use std::hash::BuildHasher;
+
+        let mask = self.ids.len() - 1;
+        let mut slot = self.hash.hash_one(uri) as usize & mask;
+        loop {
+            let id = self.ids[slot];
+            if id == 0 || links[id as usize].as_ref() == uri {
+                return slot;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn intern(&mut self, links: &mut Vec<Box<str>>, uri: &str) -> u16 {
+        for id in self.recent {
+            if links[id as usize].as_ref() == uri {
+                return id;
+            }
+        }
+        // Keep at least half the slots empty, including after this insert.
+        // At MAX_LINKS the entire slot array is 16 KiB.
+        if self.ids.len() < 2 * links.len() {
+            self.ids = vec![0; 2 * links.len().next_power_of_two()];
+            for (id, target) in links.iter().enumerate().skip(FIRST_INDEXED_LINK) {
+                let slot = self.slot(links, target);
+                self.ids[slot] = id as u16;
+            }
+        }
+        let slot = self.slot(links, uri);
+        let mut id = self.ids[slot];
+        if id == 0 {
+            if links.len() >= MAX_LINKS {
+                return 0;
+            }
+            id = links.len() as u16;
+            links.push(uri.into());
+            self.ids[slot] = id;
+        }
+        self.recent = [id, self.recent[0]];
+        id
+    }
+}
+
 pub struct Grid {
     pub is_alt: bool,
     pub rows: usize,
@@ -312,7 +370,8 @@ pub struct Grid {
     tab_stops: Vec<bool>,
     /// OSC 8 hyperlink targets; a cell's link id indexes here, 0 = none and
     /// links[0] is the empty sentinel
-    pub links: Vec<String>,
+    links: Vec<Box<str>>,
+    link_index: Option<Box<LinkIndex>>,
     /// grapheme clusters; a cell's cluster id indexes here, 0 = none and
     /// clusters[0] is the empty sentinel
     clusters: Vec<String>,
@@ -475,7 +534,8 @@ impl Grid {
             lines: (0..rows).map(|_| blank_line(cols)).collect(),
             scrollback: VecDeque::new(),
             scrollback_limit: 10_000,
-            links: vec![String::new()],
+            links: vec![Box::default()],
+            link_index: None,
             clusters: vec![String::new()],
             cluster_index: FxHashMap::default(),
             cluster_scratch: String::new(),
@@ -2118,14 +2178,19 @@ impl Grid {
         if uri.len() > MAX_LINK_BYTES {
             return 0;
         }
-        if let Some(i) = self.links.iter().position(|l| l == uri) {
-            return i as u16;
+        // Small tables stay allocation-free beyond the targets themselves.
+        let indexed = self.links.len() > LINEAR_LINKS;
+        let end = if indexed { FIRST_INDEXED_LINK } else { self.links.len() };
+        if let Some(i) = self.links[1..end].iter().position(|l| l.as_ref() == uri) {
+            return (i + 1) as u16;
         }
-        if self.links.len() >= MAX_LINKS {
-            return 0;
+        if indexed {
+            let index = self.link_index.get_or_insert_with(Default::default);
+            return index.intern(&mut self.links, uri);
         }
-        self.links.push(uri.to_string());
-        (self.links.len() - 1) as u16
+        let id = self.links.len() as u16;
+        self.links.push(uri.into());
+        id
     }
 
     fn intern_cluster(&mut self, s: &str) -> u32 {
@@ -2269,7 +2334,7 @@ impl Grid {
         if id == 0 {
             return None;
         }
-        self.links.get(id as usize).map(|s| s.as_str())
+        self.links.get(id as usize).map(AsRef::as_ref)
     }
 
     /// the contiguous run of cells on `row` sharing hyperlink `id`, as a
@@ -3066,6 +3131,29 @@ mod tests {
         assert_eq!(e, 4 + "http://a.com/x".len());
         // cursor over the leading "see" is not a link
         assert!(g.url_at(0, 1).is_none());
+    }
+
+    #[test]
+    fn hyperlink_ids_stay_in_insertion_order_across_growth_and_overflow() {
+        let mut g = Grid::new(2, 8);
+        let mut targets = Vec::new();
+        for i in 1..MAX_LINKS {
+            let target = format!("fixture/δ;{:04}", i * 73 % MAX_LINKS);
+            g.set_link(Some(&target));
+            assert_eq!(g.cursor.link as usize, i);
+            targets.push(target);
+        }
+        g.set_link(Some("fixture/extra"));
+        assert_eq!(g.cursor.link, 0);
+        // Existing IDs still resolve when there is no room for a new one.
+        for (i, target) in targets.iter().enumerate().rev() {
+            g.set_link(Some(target));
+            assert_eq!(g.cursor.link as usize, i + 1);
+            assert_eq!(g.link_uri(g.cursor.link), Some(target.as_str()));
+            g.set_link(None);
+        }
+        assert_eq!(g.links.len(), MAX_LINKS);
+        assert_eq!(g.link_uri(0), None);
     }
 
     #[test]

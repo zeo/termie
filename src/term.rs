@@ -737,8 +737,23 @@ fn notification_text(parts: &[&[u8]]) -> String {
     out
 }
 
-fn osc8_uri(parts: &[&[u8]]) -> Option<String> {
+fn osc8_uri<'a>(parts: &[&'a [u8]]) -> Option<std::borrow::Cow<'a, str>> {
+    use std::borrow::Cow;
+
     const MAX_URI_BYTES: usize = 4096;
+    // Closing a link and looking up an ordinary UTF-8 target need no copy.
+    if let [b""] = parts {
+        return Some(Cow::Borrowed(""));
+    }
+    if let [part] = parts {
+        if part.len() > MAX_URI_BYTES {
+            return None;
+        }
+        return Some(match std::str::from_utf8(part) {
+            Ok(valid) => Cow::Borrowed(valid),
+            Err(_) => String::from_utf8_lossy(part),
+        });
+    }
     let len = parts.iter().enumerate().try_fold(0usize, |len, (i, part)| {
         len.checked_add(part.len())?.checked_add(usize::from(i > 0))
     })?;
@@ -752,7 +767,9 @@ fn osc8_uri(parts: &[&[u8]]) -> Option<String> {
         }
         uri.extend_from_slice(part);
     }
-    Some(String::from_utf8_lossy(&uri).into_owned())
+    let uri = String::from_utf8(uri)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
+    Some(Cow::Owned(uri))
 }
 
 fn param_at(params: &Params, idx: usize, default: u16) -> u16 {
@@ -1989,6 +2006,17 @@ mod tests {
     }
 
     #[test]
+    fn osc8_uri_parts_borrow_plain_text_and_preserve_joining_and_limits() {
+        let single = osc8_uri(&[b"fixture"]);
+        assert!(matches!(single, Some(std::borrow::Cow::Borrowed("fixture"))));
+        assert_eq!(osc8_uri(&[b"a", b"", b"b"]).as_deref(), Some("a;;b"));
+        assert_eq!(osc8_uri(&[b"a", &[0xff]]).as_deref(), Some("a;\u{fffd}"));
+        let field = vec![b'x'; 4096];
+        assert_eq!(osc8_uri(&[&field]).as_deref().map(str::len), Some(4096));
+        assert!(osc8_uri(&[&field, b""]).is_none());
+    }
+
+    #[test]
     fn osc8_hyperlink() {
         let mut t = Terminal::new(2, 20);
         feed(&mut t, b"\x1b]8;;https://example.com\x1b\\Link\x1b]8;;\x1b\\X");
@@ -2007,7 +2035,7 @@ mod tests {
         let mut t = Terminal::new(2, 20);
         feed(&mut t, &sequence);
         assert_eq!(t.grid.lines[0][0].link, 0);
-        assert_eq!(t.grid.links.len(), 1);
+        assert!(t.grid.link_uri(1).is_none());
     }
 
     #[test]
