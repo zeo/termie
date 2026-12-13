@@ -2017,56 +2017,30 @@ impl Grid {
 
     /// erase in line: 0 = cursor..end, 1 = start..=cursor, 2 = whole line
     pub fn erase_in_line(&mut self, mode: u16) {
-        let row = self.cursor.row;
         let col = self.cursor.col;
+        let range = match mode {
+            0 if col < self.cols => col..self.cols,
+            1 => 0..col.saturating_add(1).min(self.cols),
+            2 => 0..self.cols,
+            _ => return,
+        };
         let blank = self.blank_cell();
-        match mode {
-            0 => {
-                for c in col..self.cols {
-                    self.lines[row][c] = blank;
-                }
-            }
-            1 => {
-                for c in 0..=col.min(self.cols - 1) {
-                    self.lines[row][c] = blank;
-                }
-            }
-            2 => {
-                for c in 0..self.cols {
-                    self.lines[row][c] = blank;
-                }
-            }
-            _ => {}
-        }
+        self.lines[self.cursor.row][range].fill(blank);
     }
 
     /// erase in display: 0 = cursor..end, 1 = start..=cursor, 2/3 = whole screen
     pub fn erase_in_display(&mut self, mode: u16) {
         let row = self.cursor.row;
-        let blank = self.blank_cell();
-        match mode {
+        let rows = match mode {
             0 => {
                 self.erase_in_line(0);
-                for r in (row + 1)..self.rows {
-                    for c in 0..self.cols {
-                        self.lines[r][c] = blank;
-                    }
-                }
+                row + 1..self.rows
             }
             1 => {
                 self.erase_in_line(1);
-                for r in 0..row {
-                    for c in 0..self.cols {
-                        self.lines[r][c] = blank;
-                    }
-                }
+                0..row
             }
             2 | 3 => {
-                for r in 0..self.rows {
-                    for c in 0..self.cols {
-                        self.lines[r][c] = blank;
-                    }
-                }
                 // a full screen clear also removes any image placements
                 self.placements.clear();
                 // ED 3 (xterm) additionally erases the saved-lines buffer —
@@ -2074,8 +2048,25 @@ impl Grid {
                 if mode == 3 {
                     self.discard_scrollback();
                 }
+                0..self.rows
             }
-            _ => {}
+            _ => return,
+        };
+        let blank = self.blank_cell();
+        // For very narrow rows direct stores beat a copy per row. Otherwise
+        // fill once in the current colors and copy just the cells, leaving
+        // each row's own wrapped flag and allocation intact.
+        let lines = &mut self.lines[rows];
+        if self.cols <= 8 {
+            for line in lines {
+                line[..self.cols].fill(blank);
+            }
+        } else if let Some((first, rest)) = lines.split_first_mut() {
+            let template = &mut first[..self.cols];
+            template.fill(blank);
+            for line in rest {
+                line[..self.cols].copy_from_slice(template);
+            }
         }
     }
 
@@ -2651,6 +2642,72 @@ mod tests {
         assert_eq!(g.lines[1].cells.as_ptr(), oldest);
         assert!(g.lines[1].iter().all(|cell| *cell == Cell::default()));
         assert_eq!(g.scrollback.len(), 1);
+    }
+
+    #[test]
+    fn line_erase_clips_out_of_range_columns() {
+        let mut g = Grid::new(2, 4);
+        for col in [g.cols, g.cols + 1, usize::MAX] {
+            g.lines[0][3].c = 'x';
+            g.lines[1][0].c = 'y';
+            g.cursor.col = col;
+            g.erase_in_display(0);
+            assert_eq!(g.lines[0][3].c, 'x');
+            assert_eq!(g.lines[1][0], Cell::default());
+            g.erase_in_line(1);
+            assert_eq!(g.lines[0][3], Cell::default());
+        }
+        g.cols = 0;
+        g.lines[0][0].c = 'z';
+        for mode in 0..=2 {
+            g.erase_in_line(mode);
+            assert_eq!(g.lines[0][0].c, 'z');
+        }
+    }
+
+    #[test]
+    fn display_erase_preserves_row_metadata_and_uses_the_current_pen() {
+        for cols in [7, 8, 9, 17] {
+            for mode in [0, 1, 2, 3, 4] {
+                let mut g = Grid::new(5, cols);
+                g.scroll_up(1);
+                g.view_offset = 1;
+                g.set_link(Some("fixture"));
+                g.set_scroll_region(1, 3);
+                g.goto(2, 3);
+                g.place_image_at(7, 3, 0, 1, 1, 0);
+                g.cursor.fg = Color::Indexed(7);
+                g.cursor.bg = Color::Rgb(12, 34, 56);
+                g.cursor.attrs.set_bold(true);
+                for (row, line) in g.lines.iter_mut().enumerate() {
+                    line.wrapped = row % 2 == 0;
+                    for cell in line.iter_mut() {
+                        cell.c = 'x';
+                        cell.attrs.set_italic(true);
+                        cell.link = g.cursor.link;
+                    }
+                }
+                let original = g.lines.clone();
+                let blank = Cell { fg: g.cursor.fg, bg: g.cursor.bg, ..Cell::default() };
+                g.erase_in_display(mode);
+                for (row, line) in g.lines.iter().enumerate() {
+                    assert_eq!(line.wrapped, original[row].wrapped);
+                    for (col, cell) in line.iter().enumerate() {
+                        let erased = match mode {
+                            0 => (row, col) >= (2, 3),
+                            1 => (row, col) <= (2, 3),
+                            2 | 3 => true,
+                            _ => false,
+                        };
+                        assert_eq!(*cell, if erased { blank } else { original[row][col] });
+                    }
+                }
+                assert_eq!(g.placements.is_empty(), matches!(mode, 2 | 3));
+                assert_eq!(g.scrollback.is_empty(), mode == 3);
+                assert_eq!(g.view_offset, usize::from(mode != 3));
+                assert_eq!((g.cursor.row, g.cursor.col), (2, 3));
+            }
+        }
     }
 
     #[test]
