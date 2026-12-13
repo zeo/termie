@@ -1220,31 +1220,40 @@ impl Grid {
             self.reflow(cols, rows);
         } else if rows != self.rows {
             if rows < self.rows {
-                let mut excess = self.rows - rows;
-                let below = self.lines.len().saturating_sub(self.cursor.row + 1);
-                let from_bottom = excess.min(below);
-                for _ in 0..from_bottom {
-                    self.lines.pop();
+                // Discard rows below the cursor first. If it still wouldn't
+                // fit, the prefix above it moves into history in screen order.
+                self.lines.truncate(rows.max(self.cursor.row.saturating_add(1)));
+                let excess = self.lines.len().saturating_sub(rows);
+                if excess == 1 {
+                    let line = self.lines.remove(0);
+                    drop(self.push_scrollback(line));
+                } else if excess > 1 {
+                    // Make room before appending to avoid growing a full
+                    // history when only the last few rows can survive.
+                    let keep = self.scrollback_limit.saturating_sub(excess);
+                    let evict = self.scrollback.len().saturating_sub(keep);
+                    self.scrollback.drain(..evict);
+                    let skip = excess.saturating_sub(self.scrollback_limit);
+                    self.scrollback.extend(self.lines.drain(..excess).skip(skip));
+                    self.advance_scrollback(excess);
                 }
-                excess -= from_bottom;
-                for _ in 0..excess {
-                    if !self.lines.is_empty() {
-                        let line = self.lines.remove(0);
-                        drop(self.push_scrollback(line));
-                        self.cursor.row = self.cursor.row.saturating_sub(1);
-                    }
-                }
+                self.cursor.row -= excess;
             } else {
                 let needed = rows - self.rows;
                 let pull = needed.min(self.scrollback.len());
-                for _ in 0..pull {
-                    if let Some(line) = self.scrollback.pop_back() {
-                        // the line keeps its absolute id as it moves to the screen
-                        self.total_scrolled -= 1;
-                        self.lines.insert(0, line);
-                        self.cursor.row = (self.cursor.row + 1).min(rows - 1);
-                    }
+                // Single-line drag steps need no additional rotation.
+                if pull == 1 {
+                    let line = self.scrollback.pop_back().unwrap();
+                    self.lines.insert(0, line);
+                } else if pull > 1 {
+                    // Append the history suffix in order, then shift the live
+                    // rows once. Each line keeps its absolute id.
+                    let start = self.scrollback.len() - pull;
+                    self.lines.extend(self.scrollback.drain(start..));
+                    self.lines.rotate_right(pull);
                 }
+                self.total_scrolled -= pull as u64;
+                self.cursor.row += pull;
                 let remaining = needed - pull;
                 for _ in 0..remaining {
                     self.lines.push(blank_line(cols));
@@ -1254,7 +1263,9 @@ impl Grid {
         }
 
         for line in &mut self.lines {
-            line.resize(cols, Cell::default());
+            if line.len() != cols {
+                line.resize(cols, Cell::default());
+            }
         }
 
         // keep custom stops where columns survive; new columns get the default cadence
@@ -1490,19 +1501,21 @@ impl Grid {
 
     fn push_scrollback(&mut self, line: Line) -> Option<Line> {
         self.scrollback.push_back(line);
-        self.total_scrolled += 1;
         let mut evicted = None;
         while self.scrollback.len() > self.scrollback_limit {
             evicted = self.scrollback.pop_front();
         }
-        // a view scrolled into history stays anchored to the text being read:
-        // each line entering scrollback pushes the offset up with it (typing
-        // snaps back to the live bottom — see the app's input path)
+        self.advance_scrollback(1);
+        evicted
+    }
+
+    fn advance_scrollback(&mut self, n: usize) {
+        self.total_scrolled += n as u64;
+        // A scrolled view stays anchored as new lines enter history.
         if self.view_offset > 0 {
-            self.view_offset = (self.view_offset + 1).min(self.scrollback.len());
+            self.view_offset = (self.view_offset + n).min(self.scrollback.len());
         }
         self.prune_prompts();
-        evicted
     }
 
     /// absolute index of the oldest retained line (scrollback front)
@@ -3579,6 +3592,46 @@ mod tests {
         // forward brings the view back down toward the live screen
         assert!(g.jump_prompt(true));
         assert!(g.view_offset < v2);
+    }
+
+    #[test]
+    fn height_changes_keep_history_order_and_viewport_anchors() {
+        let mut g = Grid::new(8, 6);
+        for c in 'a'..='j' {
+            g.mark_prompt();
+            g.put_char(c);
+            if c != 'j' {
+                g.carriage_return();
+                g.linefeed();
+            }
+        }
+        g.scroll_view(1);
+        let top = g.viewport_to_abs(0);
+        g.resize(6, 6);
+        assert_eq!(g.viewport_to_abs(0), top);
+        assert_eq!(g.scrollback.iter().map(|line| line[0].c).collect::<String>(), "abcd");
+        assert_eq!(g.cursor.row, 5);
+
+        // Shrink past the history cap; even some newly scrolled rows expire.
+        g.set_scrollback_limit(2);
+        g.resize(3, 6);
+        assert_eq!(g.scrollback.iter().map(|line| line[0].c).collect::<String>(), "fg");
+        assert_eq!(g.lines.iter().map(|line| line[0].c).collect::<String>(), "hij");
+        assert_eq!((g.view_offset, g.abs_base()), (2, 5));
+        assert_eq!(g.prompts.iter().map(|p| p.line).collect::<Vec<_>>(), [5, 6, 7, 8, 9]);
+
+        // Pull the surviving rows back in order and pad below the cursor.
+        g.resize(8, 6);
+        assert_eq!(g.lines.iter().map(|line| line[0].c).collect::<String>(), "fghij   ");
+        assert_eq!((g.cursor.row, g.view_offset, g.abs_base()), (4, 0, 5));
+        assert!(g.scrollback.is_empty());
+
+        g.set_scrollback_limit(0);
+        g.resize(1, 6);
+        assert_eq!(g.lines[0][0].c, 'j');
+        assert_eq!((g.cursor.row, g.view_offset, g.abs_base()), (0, 0, 9));
+        assert_eq!(g.prompts.iter().map(|p| p.line).collect::<Vec<_>>(), [9]);
+        assert!(g.scrollback.is_empty());
     }
 
     #[test]
