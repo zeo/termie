@@ -6,6 +6,7 @@ pub mod tokens;
 #[cfg(any(test, debug_assertions))]
 pub mod preview;
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -688,21 +689,33 @@ fn append_duration(text: &mut String, d: std::time::Duration) {
     };
 }
 
-/// keep the tail of a path that's too long: "…/src/render"
-fn truncate_head(s: &str, max: usize) -> String {
-    let n = s.chars().count();
-    if n <= max {
-        return s.to_string();
-    }
-    let keep = max.saturating_sub(1);
-    std::iter::once('\u{2026}').chain(s.chars().skip(n - keep)).collect()
+/// Keep the tail of a path that's too long: "…/src/render".
+fn truncate_head(s: &str, max: usize) -> Cow<'_, str> {
+    truncate_edge(s, max, true)
 }
 
-fn truncate_tail(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
+fn truncate_tail(s: &str, max: usize) -> Cow<'_, str> {
+    truncate_edge(s, max, false)
+}
+
+/// UTF-8 needs at most four bytes per scalar. Only count when the
+/// whole label might fit, so long paths cost just the visible edge.
+fn truncate_edge(s: &str, max: usize, head: bool) -> Cow<'_, str> {
+    if s.len() <= max || (s.len().div_ceil(4) <= max && s.chars().count() <= max) {
+        return Cow::Borrowed(s);
     }
-    s.chars().take(max.saturating_sub(1)).chain(std::iter::once('\u{2026}')).collect()
+    // A clipped label keeps the ellipsis even at zero room.
+    if max <= 1 {
+        return Cow::Borrowed("\u{2026}");
+    }
+    let keep = max - 1;
+    let mut chars = s.char_indices();
+    let boundary = if head { chars.nth_back(keep) } else { chars.nth(keep) };
+    let Some((cut, ch)) = boundary else {
+        return Cow::Borrowed(s);
+    };
+    let pieces = if head { ["\u{2026}", &s[cut + ch.len_utf8()..]] } else { [&s[..cut], "\u{2026}"] };
+    Cow::Owned(pieces.concat())
 }
 
 /// Keep the same scalar-count limits as the tab painter. A single slot
@@ -4954,8 +4967,8 @@ impl Renderer {
                 sx = Self::draw_text(&mut self.atlas, &mut out, FontId::Small, sx, st_top, "admin", PAPER, 1.0, st_track) + gap;
             }
             let max_cwd = ((w * 0.42) / sw).floor() as usize;
-            if let Some(cwd) = self.status.cwd.clone() {
-                let shown = truncate_head(&cwd, max_cwd.max(8));
+            if let Some(cwd) = self.status.cwd.as_deref() {
+                let shown = truncate_head(cwd, max_cwd.max(8));
                 sx = Self::draw_text(&mut self.atlas, &mut out, FontId::Small, sx, st_top, &shown, TEXT_2, 0.85, st_track) + gap;
             }
             sx - gap
@@ -4966,7 +4979,7 @@ impl Renderer {
         // command slots for its text
         self.update_hit = None;
         let mut rx = w - pad;
-        if let Some(v) = self.update_chip.clone() {
+        if let Some(v) = self.update_chip.as_deref() {
             let label = format!("UPDATE {v}");
             let lw = sicon + ig + self.text_w(FontId::Small, &label, key_track);
             let chip_pad = t(tokens::SPACE_S);
@@ -4981,9 +4994,9 @@ impl Renderer {
         }
         let room = (rx - left_end - gap).max(0.0);
         self.notice_hit = None;
-        if let Some(n) = self.notice.clone() {
+        if let Some(n) = self.notice.as_deref() {
             let maxc = ((room - sicon - ig) / sw).floor().max(0.0) as usize;
-            let shown = truncate_tail(&n, maxc);
+            let shown = truncate_tail(n, maxc);
             let nw = self.text_w(FontId::Small, &shown, st_track);
             let nx = (rx - nw).max(left_end + gap + sicon + ig);
             let ix = nx - sicon - ig;
@@ -5863,7 +5876,7 @@ impl Renderer {
         let Some(fv) = self.find_view.as_ref() else {
             return;
         };
-        let query = fv.query.clone();
+        let query = fv.query.as_str();
         let count = fv.count;
         let current = fv.current;
         let capped = fv.capped;
@@ -5913,17 +5926,17 @@ impl Renderer {
         Self::draw_icon(&mut self.atlas, out, Icon::Chevron, next_r, icon, hair, glyph, 1.0);
         Self::draw_icon(&mut self.atlas, out, Icon::Close, close_r, t(tokens::ICON_SMALL), hair, glyph, 1.0);
         let info = if bad {
-            "bad pattern".to_string()
+            Cow::Borrowed("bad pattern")
         } else if count == 0 {
             if query.is_empty() {
-                String::new()
+                Cow::Borrowed("")
             } else if capped {
-                "search incomplete".to_string()
+                Cow::Borrowed("search incomplete")
             } else {
-                "no matches".to_string()
+                Cow::Borrowed("no matches")
             }
         } else {
-            format!("{}/{}{}", current + 1, count, if capped { "+" } else { "" })
+            Cow::Owned(format!("{}/{}{}", current + 1, count, if capped { "+" } else { "" }))
         };
         let iw = if info.is_empty() { 0.0 } else { self.text_w(FontId::Small, &info, small_track) };
         let right_edge = case_r.0 - t(tokens::SPACE_S);
@@ -5940,7 +5953,7 @@ impl Renderer {
         // visible and never collides with the counter or the buttons
         let cw = self.atlas.metrics(FontId::Chrome).cell_w + track;
         let avail = (right_edge - iw - t(tokens::SPACE_M)) - qx;
-        let shown = truncate_head(&query, (avail / cw).floor().max(2.0) as usize);
+        let shown = truncate_head(query, (avail / cw).floor().max(2.0) as usize);
         let danger = crate::color::apply_min_contrast(self.skin.danger, well_bg, tokens::TEXT_CONTRAST);
         let qend = Self::draw_text(&mut self.atlas, out, FontId::Chrome, qx, iy, &shown, if bad { danger } else { ink }, 1.0, track);
         Self::push_round(out, qend + t(tokens::SPACE_3XS), iy + t(tokens::SPACE_3XS), t(tokens::SPACE_2XS), chrome_h - t(tokens::SPACE_2XS), t(tokens::SPACE_3XS), ink, 1.0);
@@ -7277,6 +7290,26 @@ mod tests {
         clip_image_v, CursorShape, FontId, GlyphAtlas, Instance, LinkPreview, Palette, Renderer,
         Terminal, ThemeId,
     };
+
+    #[test]
+    fn clipped_labels_borrow_or_keep_the_requested_unicode_edge() {
+        use super::{truncate_head, truncate_tail};
+        use std::borrow::Cow;
+
+        let s = "a目🌐z";
+        assert!(matches!(truncate_head(s, 4), Cow::Borrowed(t) if t == s));
+        assert!(matches!(truncate_tail(s, 4), Cow::Borrowed(t) if t == s));
+        assert_eq!(truncate_head(s, 3), "\u{2026}🌐z");
+        assert_eq!(truncate_tail(s, 3), "a目\u{2026}");
+        for limit in [0, 1] {
+            assert_eq!(truncate_head(s, limit), "\u{2026}");
+            assert_eq!(truncate_tail(s, limit), "\u{2026}");
+        }
+        assert_eq!(truncate_head("", 0), "");
+        assert_eq!(truncate_tail("", 0), "");
+        assert_eq!(truncate_head("語", 1), "語");
+        assert_eq!(truncate_tail("語", 1), "語");
+    }
 
     #[test]
     fn command_readout_tracks_the_focused_result_not_just_a_time_bucket() {
