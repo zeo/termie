@@ -367,9 +367,10 @@ pub type HintSpan = (Vec<(usize, usize, usize)>, String);
 fn is_hint(t: &str) -> bool {
     let url = (t.starts_with("https://") || t.starts_with("http://")) && t.len() >= 10;
     let (host, port) = t.split_once(':').unwrap_or((t, "0"));
-    let octets: Vec<&str> = host.split('.').collect();
-    let ip = octets.len() == 4
-        && octets.iter().all(|o| (1..=3).contains(&o.len()) && o.parse::<u8>().is_ok())
+    let mut octets = host.split('.');
+    let ip = (0..4).all(|_| {
+        octets.next().is_some_and(|o| (1..=3).contains(&o.len()) && o.parse::<u8>().is_ok())
+    }) && octets.next().is_none()
         && !port.is_empty()
         && port.parse::<u16>().is_ok();
     let hash = (7..=64).contains(&t.len())
@@ -590,9 +591,12 @@ impl Grid {
     pub fn hint_spans(&self) -> Vec<HintSpan> {
         let delim = |c: char| c.is_whitespace() || "\"'`<>()[]{}|".contains(c);
         let mut out = Vec::new();
+        // Each search only needs one logical line and token at a time.
+        let mut cells = Vec::with_capacity(self.cols);
+        let mut text = String::new();
         let mut row = 0;
         while row < self.rows {
-            let mut cells: Vec<(usize, usize, char)> = Vec::new();
+            cells.clear();
             loop {
                 let line = self.line_at(row);
                 cells.extend(line.iter().enumerate().filter(|(_, c)| c.c != '\0').map(|(i, c)| (row, i, c.c)));
@@ -617,7 +621,8 @@ impl Grid {
                 {
                     run = rest;
                 }
-                let text: String = run.iter().map(|c| c.2).collect();
+                text.clear();
+                text.extend(run.iter().map(|c| c.2));
                 // a url glued to a prefix (href=https://...) starts at its scheme
                 let skip = ["https://", "http://"].iter().filter_map(|s| text.find(s)).min().unwrap_or(0);
                 let run = &run[text[..skip].chars().count()..];
@@ -2884,6 +2889,16 @@ mod tests {
         assert_eq!(g.lines[0][1].c, 'b');
         // the now-orphaned lead must be blanked
         assert_eq!(g.lines[0][0].c, ' ');
+    }
+
+    #[test]
+    fn address_hints_require_four_octets_and_a_valid_optional_port() {
+        for s in ["0.0.0.0", "127.0.0.1:0", "255.255.255.255:65535"] {
+            assert!(is_hint(s), "{s}");
+        }
+        for s in ["1.2.3", "1.2.3.4.5", "1..3.4", "256.2.3.4", "1.2.3.4:", "1.2.3.4:65536"] {
+            assert!(!is_hint(s), "{s}");
+        }
     }
 
     #[test]

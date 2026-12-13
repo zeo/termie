@@ -10338,11 +10338,17 @@ impl App {
         self.show_notice(&format!("{n} hints: type a label to copy, shift and the label to type it, esc cancels"));
     }
 
+    /// Check hint ownership without building render labels on the input path.
+    fn live_hints(&self) -> Option<(&HintState, &grid::Grid)> {
+        let h = self.hints.as_ref().filter(|h| Some(h.pane) == self.active_focused_id())?;
+        let g = self.focused_grid().filter(|g| g.reflow_gen == h.reflow_gen)?;
+        Some((h, g))
+    }
+
     /// on-screen pieces of the hints still matching what was typed, as viewport
     /// spans; a hint's first piece carries the label letters left to type
     fn build_hint_view(&self) -> Option<Vec<(usize, usize, usize, String)>> {
-        let h = self.hints.as_ref().filter(|h| Some(h.pane) == self.active_focused_id())?;
-        let g = self.focused_grid().filter(|g| g.reflow_gen == h.reflow_gen)?;
+        let (h, g) = self.live_hints()?;
         Some(
             h.items
                 .iter()
@@ -10372,7 +10378,7 @@ impl App {
             }
             _ => None,
         };
-        let live = self.build_hint_view().is_some();
+        let live = self.live_hints().is_some();
         let Some((ch, h)) = ch.zip(self.hints.as_mut()).filter(|_| live) else {
             self.hints = None;
             self.redraw();
