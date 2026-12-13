@@ -1009,12 +1009,12 @@ impl Grid {
                     (if abs == b.0 { (b.1 + 1).min(self.cols) } else { self.cols }).min(len),
                 )
             };
-            let mut s = String::new();
+            let row_start = out.len();
             for cell in &line[from..to.max(from)] {
                 if cell.cluster != 0 {
-                    s.push_str(self.cluster_str(cell.cluster));
+                    out.push_str(self.cluster_str(cell.cluster));
                 } else if cell.c != '\0' {
-                    s.push(cell.c);
+                    out.push(cell.c);
                 }
             }
             // a soft-wrapped row flows straight into the next: the break was
@@ -1023,11 +1023,9 @@ impl Grid {
             // mode is a column extract — every row stays its own line there
             let wrapped = !block && line.wrapped && abs != hi;
             if !wrapped {
-                while s.ends_with(' ') {
-                    s.pop();
-                }
+                let used = out[row_start..].trim_end_matches(' ').len();
+                out.truncate(row_start + used);
             }
-            out.push_str(&s);
             if abs != hi && !wrapped {
                 out.push('\n');
             }
@@ -3246,6 +3244,23 @@ mod tests {
         g.resize(3, 7);
         let exits: Vec<_> = g.prompt_rows().map(|(_, e)| e).collect();
         assert_eq!(exits, vec![Some(0), Some(1), None]);
+    }
+
+    #[test]
+    fn copy_trims_only_the_selected_physical_row() {
+        let mut g = Grid::new(2, 4);
+        for c in "ab   ".chars() {
+            g.put_char(c);
+        }
+        // The continuation is blank, but the two spaces before it were typed.
+        assert!(g.lines[0].wrapped);
+        assert_eq!(g.selected_text((0, 0), (1, 3), false), "ab  ");
+        assert_eq!(g.selected_text((1, 3), (0, 0), true), "ab\n");
+        assert_eq!(g.selected_text((1, 0), (1, 3), false), "");
+
+        // A trailing cluster can contain its own spaces before cell padding.
+        g.lines[1][0].cluster = g.intern_cluster("e\u{301} ");
+        assert_eq!(g.selected_text((0, 0), (1, 3), false), "ab  e\u{301}");
     }
 
     #[test]
