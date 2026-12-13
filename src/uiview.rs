@@ -192,7 +192,7 @@ pub fn capture(
             }
             r.set_palette(Some(PaletteView {
                 query,
-                items: ranked.iter().map(|(_, label, _)| label.to_string()).collect(),
+                items: ranked.iter().map(|(_, label, _)| (*label).into()).collect(),
                 hints: ranked.iter().map(|(_, _, keys)| keys.to_string()).collect(),
                 selected: val("--selected").and_then(|v| v.parse().ok()).unwrap_or(0),
                 scope: "commands",

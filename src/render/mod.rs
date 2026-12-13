@@ -207,7 +207,8 @@ pub(crate) fn palette_window(selected: usize, total: usize) -> std::ops::Range<u
 /// command-palette display state
 pub struct PaletteView {
     pub query: String,
-    pub items: Vec<String>,
+    /// Built-in and profile labels borrow the static action list.
+    pub items: Vec<Cow<'static, str>>,
     /// parallel to `items`: shortcuts for visible rows, empty if none
     pub hints: Vec<String>,
     pub selected: usize,
@@ -6187,7 +6188,7 @@ impl Renderer {
                 .map(|i| Item {
                     id: i as u32,
                     role: Role::ListBoxOption,
-                    label: pv.items[i].clone(),
+                    label: pv.items[i].as_ref().to_owned(),
                     shortcut: pv.hints.get(i).cloned(),
                     bounds: geom.map(|((bx, by, bw, _), row_h, ..)| rect((bx, by + row_h * (i - first + 1) as f32 + gap, bw, row_h))),
                     selected: Some(i == pv.selected),
@@ -8268,7 +8269,7 @@ mod hit_tests {
         // picker feeds dozens of families); clicks resolve to absolute indices
         r.set_palette(Some(PaletteView {
             query: String::new(),
-            items: (0..20).map(|i| format!("font {i}")).collect(),
+            items: (0..20).map(|i| format!("font {i}").into()).collect(),
             hints: Vec::new(),
             selected: 15,
             scope: "fonts",
@@ -8331,7 +8332,7 @@ mod hit_tests {
         r.set_tabs(vec!["a".into()], 0);
         r.set_palette(Some(PaletteView {
             query: String::new(),
-            items: (0..20).map(|i| format!("font {i}")).collect(),
+            items: (0..20).map(|i| format!("font {i}").into()).collect(),
             hints: Vec::new(),
             selected: 15,
             scope: "fonts",

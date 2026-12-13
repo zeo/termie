@@ -31,6 +31,7 @@ mod uiview;
 #[cfg(feature = "microbench")]
 mod microbench;
 
+use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
@@ -979,17 +980,23 @@ fn new_tab_menu_entries() -> Vec<(String, ShellKind)> {
     rows
 }
 
-#[cfg(test)]
-fn palette_filter(query: &str) -> Vec<(&'static str, PaletteAction)> {
-    if query.trim().is_empty() {
-        return all_palette_actions().to_vec();
+/// Keep catalog order until there is a query. Borrow the static action
+/// labels and rank them alongside the current dynamic entries.
+fn palette_filter(
+    query: &str,
+    extra: impl Iterator<Item = (String, PaletteAction)>,
+) -> Vec<(Cow<'static, str>, PaletteAction)> {
+    let query = query.trim();
+    let actions = all_palette_actions().iter().map(|&(label, action)| (Cow::Borrowed(label), action));
+    let rows = actions.chain(extra.map(|(label, action)| (Cow::Owned(label), action)));
+    if query.is_empty() {
+        return rows.collect();
     }
-    let mut scored: Vec<(i32, &'static str, PaletteAction)> = all_palette_actions()
-        .iter()
-        .filter_map(|(label, a)| fuzzy_score(query, label).map(|s| (s, *label, *a)))
+    let mut scored: Vec<_> = rows
+        .filter_map(|(label, action)| fuzzy_score(query, &label).map(|score| (score, label, action)))
         .collect();
-    scored.sort_by(|x, y| y.0.cmp(&x.0).then_with(|| x.1.cmp(y.1)));
-    scored.into_iter().map(|(_, l, a)| (l, a)).collect()
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, label, action)| (label, action)).collect()
 }
 
 /// Keep only the newest occurrence of each single-line palette label.
@@ -1020,19 +1027,25 @@ fn recent_command_labels(g: &grid::Grid) -> Vec<(u64, String)> {
 }
 
 /// searchable tab rows, numbered for duplicate titles and direct numeric lookup
-fn tab_filter(query: &str, labels: &[String]) -> Vec<(String, usize)> {
+fn tab_filter(query: &str, labels: impl IntoIterator<Item = impl AsRef<str>>) -> Vec<(String, usize)> {
+    use std::fmt::Write as _;
+
     let query = query.trim();
-    let mut rows: Vec<(i32, usize, String)> = labels
-        .iter()
-        .enumerate()
-        .filter_map(|(i, label)| {
-            let row = format!("{}  {label}", i + 1);
-            fuzzy_score(query, &row).map(|score| (score, i, row))
-        })
-        .collect();
-    if !query.is_empty() {
-        rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let numbered = labels.into_iter().enumerate().map(|(i, label)| {
+        let label = label.as_ref();
+        let number = i + 1;
+        let digits = number.ilog10() as usize + 1;
+        let mut row = String::with_capacity(digits + 2 + label.len());
+        let _ = write!(row, "{number}  {label}");
+        (row, i)
+    });
+    if query.is_empty() {
+        return numbered.collect();
     }
+    let mut rows: Vec<_> = numbered
+        .filter_map(|(row, i)| fuzzy_score(query, &row).map(|score| (score, i, row)))
+        .collect();
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     rows.into_iter().map(|(_, i, row)| (row, i)).collect()
 }
 
@@ -6077,10 +6090,10 @@ impl App {
 
     /// monospace families matching the picker query (fuzzy, best-first);
     /// empty query returns the full list
-    fn font_pick_filter(&self, query: &str) -> Vec<String> {
+    fn font_pick_filter(&self, query: &str) -> Vec<Cow<'static, str>> {
         let q = query.trim();
         if q.is_empty() {
-            return self.font_families.clone();
+            return self.font_families.iter().cloned().map(Cow::Owned).collect();
         }
         let mut scored: Vec<(i32, &String)> = self
             .font_families
@@ -6088,45 +6101,31 @@ impl App {
             .filter_map(|f| fuzzy_score(q, f).map(|s| (s, f)))
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-        scored.into_iter().map(|(_, f)| f.clone()).collect()
+        scored.into_iter().map(|(_, f)| Cow::Owned(f.clone())).collect()
     }
 
-    fn palette_choices(&self, mode: PaletteMode, query: &str) -> Vec<(String, PaletteAction)> {
+    fn palette_choices(&self, mode: PaletteMode, query: &str) -> Vec<(Cow<'static, str>, PaletteAction)> {
         match mode {
             PaletteMode::Commands => {
-                let mut rows: Vec<(String, PaletteAction)> = all_palette_actions()
-                    .iter()
-                    .map(|(label, action)| (label.to_string(), *action))
-                    .collect();
-                rows.extend(self.persisted.bookmarks.iter().enumerate().map(|(i, path)| {
+                let bookmarks = self.persisted.bookmarks.iter().enumerate().map(|(i, path)| {
                     (
                         format!("open bookmark: {}  {}", bookmark_name(path), path),
                         PaletteAction::OpenBookmark(i),
                     )
-                }));
-                rows.extend(self.snippets().enumerate().map(|(i, (name, text))| (format!("snippet: {name}  {text}"), PaletteAction::Snippet(i))));
-                rows.extend(self.recent_commands().into_iter().map(|(line, cmd)| (format!("recent: {cmd}"), PaletteAction::RecentCommand(line))));
-                let query = query.trim();
-                if query.is_empty() {
-                    return rows;
-                }
-                let mut scored: Vec<(i32, String, PaletteAction)> = rows
+                });
+                let snippets = self.snippets().enumerate().map(|(i, (name, text))| {
+                    (format!("snippet: {name}  {text}"), PaletteAction::Snippet(i))
+                });
+                let recent = self
+                    .recent_commands()
                     .into_iter()
-                    .filter_map(|(label, action)| {
-                        fuzzy_score(query, &label).map(|score| (score, label, action))
-                    })
-                    .collect();
-                scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                scored
-                    .into_iter()
-                    .map(|(_, label, action)| (label, action))
-                    .collect()
+                    .map(|(line, cmd)| (format!("recent: {cmd}"), PaletteAction::RecentCommand(line)));
+                palette_filter(query, bookmarks.chain(snippets).chain(recent))
             }
             PaletteMode::Tabs => {
-                let labels: Vec<String> = self.pw.tabs.iter().map(tab_label).collect();
-                tab_filter(query, &labels)
+                tab_filter(query, self.pw.tabs.iter().map(tab_label))
                     .into_iter()
-                    .map(|(label, tab)| (label, PaletteAction::SelectTab(tab)))
+                    .map(|(label, tab)| (Cow::Owned(label), PaletteAction::SelectTab(tab)))
                     .collect()
             }
         }
@@ -6161,11 +6160,11 @@ impl App {
             return;
         };
         let list = self.font_pick_filter(&p.query);
-        let Some(name) = list.get(p.selected).cloned() else {
+        let Some(name) = list.get(p.selected) else {
             return;
         };
         if let Some(r) = self.pw.renderer.as_mut() {
-            r.set_font_by_name(&name);
+            r.set_font_by_name(name);
         }
         self.relayout_all();
         self.redraw();
@@ -6176,7 +6175,7 @@ impl App {
         let orig = self.font_pick_orig.take();
         let picked = self.font_pick.take();
         let chosen = if commit {
-            picked.and_then(|p| self.font_pick_filter(&p.query).get(p.selected).cloned())
+            picked.and_then(|p| self.font_pick_filter(&p.query).into_iter().nth(p.selected)).map(Cow::into_owned)
         } else {
             None
         };
@@ -15682,10 +15681,36 @@ mod tests {
         let scattered = fuzzy_score("set", "split vertical").unwrap();
         assert!(prefix > scattered);
         // filter returns only subsequence matches, best-first, and a clean prefix wins
-        let r = palette_filter("split");
+        let r = palette_filter("split", std::iter::empty());
         assert!(r.iter().all(|(l, _)| fuzzy_score("split", l).is_some()));
         assert!(r.first().map(|(l, _)| l.starts_with("split")).unwrap_or(false));
-        assert_eq!(palette_filter("").len(), all_palette_actions().len());
+        assert_eq!(palette_filter("", std::iter::empty()).len(), all_palette_actions().len());
+    }
+
+    #[test]
+    fn palette_filter_borrows_catalog_and_keeps_dynamic_indices() {
+        use PaletteAction::{RecentCommand, Snippet};
+
+        // Saved and per-folder snippets can have identical display labels.
+        let extra = [
+            ("snippet: 雲".to_owned(), Snippet(4)),
+            ("snippet: 雲".to_owned(), Snippet(5)),
+            ("recent: label".to_owned(), RecentCommand(42)),
+        ];
+        let rows = palette_filter("  ", extra.clone().into_iter());
+        let (catalog, tail) = rows.split_at(all_palette_actions().len());
+        assert!(catalog.iter().all(|(label, _)| matches!(label, Cow::Borrowed(_))));
+        assert!(tail.iter().all(|(label, _)| matches!(label, Cow::Owned(_))));
+        assert_eq!(
+            tail.iter().map(|(_, action)| *action).collect::<Vec<_>>(),
+            [Snippet(4), Snippet(5), RecentCommand(42)]
+        );
+        let hits: Vec<_> = palette_filter(" 雲 ", extra.into_iter())
+            .into_iter()
+            .map(|(_, action)| action)
+            .filter(|action| matches!(action, Snippet(_) | RecentCommand(_)))
+            .collect();
+        assert_eq!(hits, [Snippet(4), Snippet(5)]);
     }
 
     #[test]
