@@ -8,6 +8,7 @@ const MAX_LINK_BYTES: usize = 4096;
 const LINEAR_LINKS: usize = 32;
 // ID 0 is the sentinel; keep the first three targets on the direct path.
 const FIRST_INDEXED_LINK: usize = 4;
+const MAX_FIND_SEED_CHARS: usize = 128;
 const MAX_SEARCH_MATCHES: usize = 100_000;
 const MAX_SEARCH_WORK: usize = 4_000_000;
 const MAX_SEARCH_RUN_CHARS: usize = 65_536;
@@ -1110,11 +1111,30 @@ impl Grid {
     /// between mouse-down and copy are skipped
     pub fn selected_text(&self, start: (u64, usize), end: (u64, usize), block: bool) -> String {
         let mut out = String::new();
-        self.append_selection(&mut out, start, end, block);
+        self.append_selection::<false>(&mut out, start, end, block);
         out
     }
 
-    fn append_selection(&self, out: &mut String, start: (u64, usize), end: (u64, usize), block: bool) {
+    /// A short, single-line selection can prefill Find.
+    pub(crate) fn find_seed(&self, start: (u64, usize), end: (u64, usize), block: bool) -> Option<String> {
+        let mut text = String::new();
+        // A single row cannot have a join to reject. Use the same
+        // unbounded copy path as ordinary selections.
+        if start.0 == end.0 {
+            self.append_selection::<false>(&mut text, start, end, block);
+        } else {
+            self.append_selection::<true>(&mut text, start, end, block);
+        }
+        (!text.is_empty() && !text.contains('\n') && text.chars().count() <= MAX_FIND_SEED_CHARS).then_some(text)
+    }
+
+    fn append_selection<const FOR_FIND: bool>(
+        &self,
+        out: &mut String,
+        start: (u64, usize),
+        end: (u64, usize),
+        block: bool,
+    ) {
         let (mut a, mut b) = (start, end);
         if a > b {
             std::mem::swap(&mut a, &mut b);
@@ -1132,6 +1152,13 @@ impl Grid {
             let Some(line) = self.line_at_abs(abs) else {
                 continue;
             };
+            // Reject a hard break before copying its row. Previous rows in a
+            // candidate seed were soft wrapped and cannot be trimmed later.
+            // More than four UTF-8 bytes per allowed scalar is always too long.
+            if FOR_FIND && ((abs != hi && (block || !line.wrapped)) || out.len() > 4 * MAX_FIND_SEED_CHARS) {
+                out.clear();
+                return;
+            }
             // clamp both ends to the line length: a resize can shrink lines
             // between mouse-down and copy, leaving start col past the new width
             let len = line.len();
@@ -1682,7 +1709,7 @@ impl Grid {
         if last == start.0 && end < start.1 {
             return "";
         }
-        self.append_selection(scratch, start, (last, end), false);
+        self.append_selection::<false>(scratch, start, (last, end), false);
         scratch.trim()
     }
 
@@ -3362,6 +3389,65 @@ mod tests {
         let row = g.abs_base();
         assert_eq!(g.word_bounds(0, 1), (0, 2));
         assert_eq!(g.word_boundary((row, 0), true), (row, 2));
+    }
+
+    #[test]
+    fn find_seed_rejects_only_retained_breaks() {
+        let mut g = Grid::new(2, 4);
+        for c in "ab  cd".chars() {
+            g.put_char(c);
+        }
+        let (a, b) = ((1, 3), (0, 0));
+        assert_eq!(g.find_seed(a, b, false).as_deref(), Some("ab  cd"));
+        assert_eq!(g.find_seed(a, b, true), None);
+        g.lines[0].wrapped = false;
+        assert_eq!(g.find_seed(a, b, false), None);
+        assert_eq!(g.selected_text(a, b, false), "ab\ncd");
+
+        // Only "cd" remains selected after the first row leaves history.
+        g.set_scrollback_limit(0);
+        g.linefeed();
+        assert_eq!(g.find_seed(a, b, false).as_deref(), Some("cd"));
+        assert_eq!(g.find_seed(a, b, true).as_deref(), Some("cd"));
+    }
+
+    #[test]
+    fn find_seed_counts_scalars_after_trimming_the_last_row() {
+        let mut g = Grid::new(4, 64);
+        for line in &mut g.lines[..2] {
+            line.wrapped = true;
+            for cell in line.iter_mut() {
+                cell.c = '𐐀';
+            }
+        }
+        let seed = "𐐀".repeat(128);
+        assert_eq!(g.find_seed((0, 0), (2, 63), false).as_deref(), Some(seed.as_str()));
+        g.lines[2][0].c = 'x';
+        assert_eq!(g.find_seed((0, 0), (2, 63), false), None);
+        g.lines[2].wrapped = true;
+        assert_eq!(g.find_seed((0, 0), (3, 63), false), None);
+        assert_eq!(g.selected_text((0, 0), (3, 63), false), format!("{seed}x{}", " ".repeat(63)));
+    }
+
+    #[test]
+    fn find_seed_preserves_combining_marks_and_trims_only_copy_padding() {
+        let mut g = Grid::new(17, 4);
+        let seed = "e\u{301}".repeat(64);
+        for c in seed.chars() {
+            g.put_char(c);
+        }
+        assert_eq!(g.find_seed((0, 0), (15, 3), false).as_deref(), Some(seed.as_str()));
+        g.put_char('x');
+        assert_eq!(g.find_seed((0, 0), (16, 3), false), None);
+
+        let mut g = Grid::new(1, 1024);
+        g.cursor.attrs.set_hidden(true);
+        for c in "  漢 \u{2003} ".chars() {
+            g.put_char(c);
+        }
+        assert_eq!(g.find_seed((0, 0), (0, 1023), false).as_deref(), Some("  漢 \u{2003}"));
+        g.lines[0][1].c = '\n';
+        assert_eq!(g.find_seed((0, 0), (0, 1023), false), None);
     }
 
     #[test]

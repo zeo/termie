@@ -6205,16 +6205,15 @@ impl App {
         // as a substring search so they leave the box empty
         let seed = self
             .selection
-            .filter(|s| Some(s.pane) == self.active_focused_id())
+            .filter(|s| s.pane == owner_pane)
             .and_then(|s| {
                 self.pw.tabs
                     .get(self.pw.active_tab)
                     .and_then(|t| t.root.as_ref())
                     .and_then(|r| find_pane(r, s.pane))
                     .filter(|p| p.term.grid.reflow_gen == s.reflow_gen)
-                    .map(|p| p.term.grid.selected_text(s.start, s.end, s.block))
+                    .and_then(|p| p.term.grid.find_seed(s.start, s.end, s.block))
             })
-            .filter(|t| !t.is_empty() && !t.contains('\n') && t.chars().count() <= 128)
             .unwrap_or_default();
         let seeded = !seed.is_empty();
         let grid_epoch = self.focused_grid_epoch().unwrap_or_default();
