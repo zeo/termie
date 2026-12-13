@@ -439,12 +439,6 @@ fn liga_char(c: char) -> bool {
     )
 }
 
-/// snapshot of a tab row for painting: index, tab rect, close rect, label,
-/// active, hovered, close-hovered, badge severity (0 none .. 4 failed),
-/// user-picked tint (ansi palette index)
-/// index, rect, close rect, label, active, hover, close hover, status, tint
-type TabItem = (usize, Rect, Rect, String, bool, f32, f32, u8, Option<u8>);
-
 /// GPU backend choice for compatibility; persisted + applied at startup
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BackendChoice {
@@ -660,12 +654,32 @@ fn truncate_tail(s: &str, max: usize) -> String {
     s.chars().take(max.saturating_sub(1)).chain(std::iter::once('\u{2026}')).collect()
 }
 
+/// Keep the same scalar-count limits as the tab painter. A single slot
+/// shows the first character, not an ellipsis. Reuse one buffer per frame.
+fn fit_tab_label<'a>(label: &'a str, maxc: usize, scratch: &'a mut String) -> &'a str {
+    if label.len() <= maxc {
+        return label;
+    }
+    let Some((end, _)) = label.char_indices().nth(maxc) else {
+        return label;
+    };
+    if maxc <= 1 {
+        return &label[..end];
+    }
+    scratch.clear();
+    scratch.reserve(end + '\u{2026}'.len_utf8());
+    scratch.push_str(&label[..end]);
+    scratch.pop();
+    scratch.push('\u{2026}');
+    scratch
+}
+
 /// shrink tab widths to fit `avail`: lower a shared cap until the total fits
 /// (widest give way first), and never go below an even share
-fn fit_widths(natural: &[f32], avail: f32) -> Vec<f32> {
+fn fit_widths(natural: &mut [f32], avail: f32) {
     let total: f32 = natural.iter().sum();
     if total <= avail || natural.is_empty() {
-        return natural.to_vec();
+        return;
     }
     let mut sorted = natural.to_vec();
     sorted.sort_by(|a, b| a.total_cmp(b));
@@ -679,7 +693,9 @@ fn fit_widths(natural: &[f32], avail: f32) -> Vec<f32> {
         }
         rest -= w;
     }
-    natural.iter().map(|w| w.min(cap).max(1.0)).collect()
+    for w in natural {
+        *w = w.min(cap).max(1.0);
+    }
 }
 
 fn in_rect(x: f32, y: f32, r: (f32, f32, f32, f32)) -> bool {
@@ -2820,7 +2836,7 @@ impl Renderer {
         // stay visible and clickable
         let cc = t(tokens::HIT_MIN);
         let track = self.track_for(FontId::Chrome);
-        let natural: Vec<f32> = self
+        let mut widths: Vec<f32> = self
             .tabs
             .iter()
             .map(|label| {
@@ -2830,10 +2846,10 @@ impl Renderer {
             })
             .collect();
         // a narrow window or large text gives the wordmark's room to the tabs
-        let wordmark = natural.iter().sum::<f32>() <= room(self.tabs_start_x(true));
+        let wordmark = widths.iter().sum::<f32>() <= room(self.tabs_start_x(true));
         let start = self.tabs_start_x(wordmark);
-        let widths = fit_widths(&natural, room(start));
-        let mut tabs = Vec::new();
+        fit_widths(&mut widths, room(start));
+        let mut tabs = Vec::with_capacity(widths.len());
         let mut x = start;
         for (i, &tab_w) in widths.iter().enumerate() {
             // below this the close target would eat the whole tab; drop it and
@@ -4603,7 +4619,6 @@ impl Renderer {
         let badge = self.badge_size();
         let badge_y = ((tbh - badge) / 2.0).round();
         Self::push_icon(&mut out, pad, badge_y, badge, 1.0);
-        // tabs: snapshot to owned data so the atlas can be borrowed mutably
         let tl = self.tab_layout();
         if tl.wordmark {
             let wx = pad + badge + t(tokens::SPACE_S);
@@ -4611,21 +4626,13 @@ impl Renderer {
             let _ = Self::draw_text(&mut self.atlas, &mut out, FontId::Chrome, wx, text_top, "termie", BAR_TEXT, 1.0, track);
         }
         let active_tab = self.active_tab;
-        let tab_items: Vec<TabItem> = tl
+        // Snapshot hover progress once so the label and its dividers agree.
+        let hovers: Vec<_> = tl
             .tabs
             .iter()
-            .map(|(i, rect, close)| {
-                (
-                    *i,
-                    *rect,
-                    *close,
-                    self.tabs.get(*i).cloned().unwrap_or_default(),
-                    *i == active_tab,
-                    self.hover_a(Hot::Tab(*i)).max(self.hover_a(Hot::TabClose(*i))),
-                    self.hover_a(Hot::TabClose(*i)),
-                    self.tab_status.get(*i).copied().unwrap_or(0),
-                    self.tab_colors.get(*i).copied().flatten(),
-                )
+            .map(|(i, _, _)| {
+                let ha = self.hover_a(Hot::Tab(*i)).max(self.hover_a(Hot::TabClose(*i)));
+                (ha, self.hover_a(Hot::TabClose(*i)))
             })
             .collect();
         let bar_y = hair;
@@ -4634,9 +4641,13 @@ impl Renderer {
         let rail_y = tbh - hair * 2.0 - rail_h;
         let rail_inset = t(tokens::SPACE_S);
         let cw_c = self.atlas.metrics(FontId::Chrome).cell_w + track;
-        for (i, rect, close, label, active, ha, close_ha, attn, tint) in &tab_items {
-            let (tx, _ty, tw, _th) = *rect;
-            if *active {
+        let mut truncated = String::new();
+        for (&(i, rect, close), &(ha, close_ha)) in tl.tabs.iter().zip(&hovers) {
+            let active = i == active_tab;
+            let attn = self.tab_status.get(i).copied().unwrap_or(0);
+            let tint = self.tab_colors.get(i).copied().flatten();
+            let (tx, _ty, tw, _th) = rect;
+            if active {
                 // the active tab sits pressed into the bar
                 let slot = (tx, bar_y, tw, bar_h);
                 Self::push_gel(&mut out, slot, 0.0, self.skin.nav_active.map(|c| self.nav_tint(c)), 1.0);
@@ -4646,42 +4657,31 @@ impl Renderer {
                     Self::push_rect(&mut out, tx, bar_y, hair, bar_h, black, 0.5);
                     Self::push_rect(&mut out, tx + tw - hair, bar_y, hair, bar_h, black, 0.5);
                 }
-            } else if *ha > 0.0 {
+            } else if ha > 0.0 {
                 Self::push_rect(&mut out, tx, bar_y, tw, bar_h, WHITE, 0.06 * ha);
             }
             // a user-picked tab color washes over the base fill, stronger on
             // the active tab so the tint reads without drowning the label
             if let Some(ci) = tint.filter(|_| self.skin.gloss) {
                 let c = self.palette.ansi_color(ci);
-                Self::push_rect(&mut out, tx, bar_y, tw, bar_h, c, if *active { 0.28 } else { 0.14 });
+                Self::push_rect(&mut out, tx, bar_y, tw, bar_h, c, if active { 0.28 } else { 0.14 });
             }
 
             // the close slot is always reserved so a tab never changes width on
             // hover; the close icon shows in it on the active or hovered tab,
             // and a status dot holds it otherwise
-            let show_close = (*active || *ha > 0.0) && close.2 > 0.0;
+            let show_close = (active || ha > 0.0) && close.2 > 0.0;
             let label_x = tx + t(tokens::TAB_INSET);
             // without a close slot a status mark takes the tab's trailing edge
-            let mark_w = if *attn != 0 { t(tokens::ICON_SMALL) + t(tokens::SPACE_XS) } else { 0.0 };
+            let mark_w = if attn != 0 { t(tokens::ICON_SMALL) + t(tokens::SPACE_XS) } else { 0.0 };
             let label_end = if close.2 > 0.0 { close.0 - t(tokens::SPACE_XS) } else { tx + tw - t(tokens::SPACE_S) - mark_w };
             // a pixel of slack: the tab and close rects round to whole pixels,
             // and a tab sized to its label exactly must not lose a glyph to that
             let maxc = ((label_end - label_x + 1.0).max(0.0) / cw_c).floor() as usize;
-            let label_bg = if *active { self.nav_tint(self.skin.nav_active[3]) } else { BAR_BG };
-            // borrow the already-owned snapshot label; only allocate when the
-            // label actually needs truncating (the common case fits as-is)
-            let truncated;
-            let lab: &str = if label.chars().count() > maxc {
-                truncated = if maxc > 1 {
-                    label.chars().take(maxc - 1).collect::<String>() + "\u{2026}"
-                } else {
-                    label.chars().take(maxc).collect()
-                };
-                &truncated
-            } else {
-                label
-            };
-            let lc = if *active {
+            let label_bg = if active { self.nav_tint(self.skin.nav_active[3]) } else { BAR_BG };
+            let label = self.tabs.get(i).map_or("", String::as_str);
+            let lab = fit_tab_label(label, maxc, &mut truncated);
+            let lc = if active {
                 self.skin.nav_active_text
             } else if !self.skin.gloss {
                 BAR_TEXT
@@ -4692,40 +4692,40 @@ impl Renderer {
             Self::engrave(&self.skin, &mut self.atlas, &mut out, FontId::Chrome, label_x, text_top, lab, hair, track);
             let _ = Self::draw_text(&mut self.atlas, &mut out, FontId::Chrome, label_x, text_top, lab, lc, 1.0, track);
 
-            let signal = if *active { None } else { self.tab_signal_phase(*i) };
+            let signal = if active { None } else { self.tab_signal_phase(i) };
             if let Some((reach, rail_a, _)) = signal
-                && (*attn == 2 || *attn == 4)
+                && (attn == 2 || attn == 4)
             {
-                let c = self.palette.ansi_color(if *attn == 4 { 1 } else { 2 });
+                let c = self.palette.ansi_color(if attn == 4 { 1 } else { 2 });
                 let full = tw - rail_inset * 2.0;
                 Self::push_round(&mut out, tx + rail_inset, rail_y, full * reach, rail_h, rail_h / 2.0, c, rail_a);
             }
             if show_close {
-                let (cx, cy, ccw, cch) = *close;
-                if *close_ha > 0.0 {
+                let (cx, cy, ccw, cch) = close;
+                if close_ha > 0.0 {
                     Self::push_round(&mut out, cx, cy, ccw, cch, t(tokens::RADIUS_CHIP), WHITE, 0.12 * close_ha);
                 }
-                let (rest, hot) = if *active && !self.skin.gloss { (self.skin.nav_active_text, self.skin.nav_active_text) } else { (BAR_MUTE, WHITE) };
-                let c = rest.lerp(hot, *close_ha);
-                Self::draw_icon(&mut self.atlas, &mut out, Icon::Close, *close, t(tokens::ICON_SMALL), stroke, c, 1.0);
-            } else if let Some((dot, da)) = self.status_dot(*attn, label_bg) {
+                let (rest, hot) = if active && !self.skin.gloss { (self.skin.nav_active_text, self.skin.nav_active_text) } else { (BAR_MUTE, WHITE) };
+                let c = rest.lerp(hot, close_ha);
+                Self::draw_icon(&mut self.atlas, &mut out, Icon::Close, close, t(tokens::ICON_SMALL), stroke, c, 1.0);
+            } else if let Some((dot, da)) = self.status_dot(attn, label_bg) {
                 let dot_a = signal.map_or(1.0, |(_, _, d)| d);
                 if dot_a > 0.0 {
                     let d = t(tokens::DOT).max(4.0);
                     let size = t(tokens::ICON_SMALL);
-                    let (cx, _cy, ccw, _cch) = *close;
+                    let (cx, _cy, ccw, _cch) = close;
                     let slot = if ccw > 0.0 { (cx, ccw) } else { (tx + tw - size - t(tokens::SPACE_S), size) };
-                    Self::push_status_mark(&mut self.atlas, &mut out, *attn, (slot.0, 0.0, slot.1, tbh), size, d, stroke, dot, da * dot_a);
+                    Self::push_status_mark(&mut self.atlas, &mut out, attn, (slot.0, 0.0, slot.1, tbh), size, d, stroke, dot, da * dot_a);
                 }
             }
         }
         // hairline dividers between neighboring inactive tabs; hidden beside
         // the active or hovered tab so the lit tab stands on clean ground
         let div_h = t(tokens::TAB_DIVIDER);
-        for pair in tab_items.windows(2) {
+        for (pair, hover) in tl.tabs.windows(2).zip(hovers.windows(2)) {
             let (a, b) = (&pair[0], &pair[1]);
-            let quiet = 1.0 - a.5.max(b.5);
-            if !a.4 && !b.4 && quiet > 0.0 {
+            let quiet = 1.0 - hover[0].0.max(hover[1].0);
+            if a.0 != active_tab && b.0 != active_tab && quiet > 0.0 {
                 // an etched groove: a dark cut with light catching its far edge
                 let x = (b.1.0 - hair / 2.0).round();
                 let y = ((tbh - div_h) / 2.0).round();
@@ -4736,24 +4736,31 @@ impl Renderer {
 
         // active-tab accent rail: a short rounded bar inset from the tab edges
         // that springs from the old tab to the new on a switch
-        if let Some(item) = tab_items.iter().find(|t| t.0 == active_tab) {
+        if let Some(item) = tl.tabs.get(active_tab) {
             let (ax, _, aw, _) = item.1;
             let (ux, uw) = match self
                 .tab_slide_p()
-                .and_then(|(old, e)| tab_items.iter().find(|t| t.0 == old).map(|o| (o.1, e)))
+                .and_then(|(old, e)| tl.tabs.get(old).map(|o| (o.1, e)))
             {
                 Some(((ox, _, ow, _), e)) => (ox + (ax - ox) * e, ow + (aw - ow) * e),
                 None => (ax, aw),
             };
             // a tinted active tab colors its rail too
-            let rail = item.8.map(|ci| self.palette.ansi_color(ci)).unwrap_or(RAIL);
+            let rail = self
+                .tab_colors
+                .get(active_tab)
+                .copied()
+                .flatten()
+                .map(|ci| self.palette.ansi_color(ci))
+                .unwrap_or(RAIL);
             Self::push_round(&mut out, ux + rail_inset, rail_y, uw - rail_inset * 2.0, rail_h, rail_h / 2.0, rail, 1.0);
         }
         if let Some(index) = self.tab_drop {
-            let x = tab_items
+            let x = tl
+                .tabs
                 .get(index)
                 .map(|tab| tab.1.0)
-                .or_else(|| tab_items.last().map(|tab| tab.1.0 + tab.1.2))
+                .or_else(|| tl.tabs.last().map(|tab| tab.1.0 + tab.1.2))
                 .unwrap_or(tl.newtab.0);
             let marker_w = t(tokens::SPACE_XS).max(hair * 2.0);
             let my = t(tokens::SPACE_S);
@@ -7219,6 +7226,40 @@ mod tests {
         clip_image_v, CursorShape, FontId, GlyphAtlas, Instance, LinkPreview, Palette, Renderer,
         Terminal, ThemeId,
     };
+
+    #[test]
+    fn tab_label_clips_by_character_and_reuses_space() {
+        use super::fit_tab_label;
+
+        let mut scratch = String::new();
+        let label = "編輯 🌐";
+        assert!(std::ptr::eq(fit_tab_label(label, 4, &mut scratch), label));
+        assert_eq!(fit_tab_label(label, 0, &mut scratch), "");
+        assert_eq!(fit_tab_label(label, 1, &mut scratch), "編");
+        assert_eq!(scratch.capacity(), 0);
+        assert_eq!(fit_tab_label(label, 3, &mut scratch), "編輯\u{2026}");
+        let capacity = scratch.capacity();
+        assert_eq!(fit_tab_label("a\u{301}bc", 3, &mut scratch), "a\u{301}\u{2026}");
+        assert_eq!(fit_tab_label("abc", 2, &mut scratch), "a\u{2026}");
+        assert_eq!(scratch.capacity(), capacity);
+        assert_eq!(fit_tab_label("", 0, &mut scratch), "");
+    }
+
+    #[test]
+    fn tab_widths_preserve_order_and_give_up_the_widest_space_first() {
+        use super::fit_widths;
+
+        let mut widths = [100.0, 220.0, 140.0];
+        fit_widths(&mut widths, 460.0);
+        assert_eq!(widths, [100.0, 220.0, 140.0]);
+        fit_widths(&mut widths, 390.0);
+        assert_eq!(widths, [100.0, 150.0, 140.0]);
+        fit_widths(&mut widths, 300.0);
+        assert_eq!(widths, [100.0; 3]);
+        fit_widths(&mut widths, 0.0);
+        assert_eq!(widths, [1.0; 3]);
+        fit_widths(&mut [], 0.0);
+    }
 
     #[test]
     fn static_running_badges_do_not_keep_the_command_timer_awake() {
