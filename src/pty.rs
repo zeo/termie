@@ -75,7 +75,11 @@ impl InputQueue {
         }
         state.bytes += bytes.len();
         state.pending.push_back(bytes.to_vec());
-        self.ready.notify_one();
+        // The sole writer waits only on an empty queue, under this same lock.
+        // Wake it for the first packet of a burst, not for each queued byte.
+        if state.pending.len() == 1 {
+            self.ready.notify_one();
+        }
         true
     }
 
@@ -1317,6 +1321,39 @@ mod tests {
         drop(pty);
         assert!(killed.load(Ordering::Acquire));
         assert!(!queue_write(&queue, b"input"));
+    }
+
+    #[test]
+    fn writer_queue_wakes_after_each_drained_burst() {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        use std::time::Duration;
+
+        let queue = Arc::new(InputQueue::new());
+        let worker = queue.clone();
+        let (tx, rx) = mpsc::channel();
+        let writer = thread::spawn(move || {
+            while let Some(bytes) = worker.pop() {
+                if tx.send(bytes).is_err() {
+                    break;
+                }
+            }
+        });
+        let timeout = Duration::from_secs(5);
+        for round in 0u8..4 {
+            for i in 0..MAX_PTY_WRITE_QUEUE_ITEMS {
+                assert!(queue.try_push(&[round, i as u8]));
+            }
+            for i in 0..MAX_PTY_WRITE_QUEUE_ITEMS {
+                let packet = rx.recv_timeout(timeout);
+                if packet.is_err() {
+                    queue.close();
+                }
+                assert_eq!(packet.unwrap(), [round, i as u8]);
+            }
+        }
+        queue.close();
+        assert_eq!(rx.recv_timeout(timeout), Err(RecvTimeoutError::Disconnected));
+        writer.join().unwrap();
     }
 
     #[test]
