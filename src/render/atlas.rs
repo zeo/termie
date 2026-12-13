@@ -31,6 +31,7 @@ pub fn parse_font_features(spec: &str) -> FontFeatures {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u8)]
 pub enum FontId {
     /// terminal grid content (Iosevka)
     Content,
@@ -50,6 +51,16 @@ pub struct GlyphKey {
     pub c: char,
     pub bold: bool,
     pub italic: bool,
+}
+
+impl GlyphKey {
+    /// Four styles for each possible font byte. One spare slot keeps
+    /// the stride odd so adjacent scalars spread across hash buckets.
+    fn cache_id(self) -> u32 {
+        const STRIDE: u32 = 4 * (u8::MAX as u32 + 1) + 1;
+        let style = ((self.font as u32) << 2) | ((self.italic as u32) << 1) | self.bold as u32;
+        u32::from(self.c) * STRIDE + style
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -159,7 +170,7 @@ pub struct GlyphAtlas {
     /// whether system fonts have been scanned into the db yet (lazy)
     system_loaded: bool,
 
-    cache: FxHashMap<GlyphKey, Option<AtlasGlyph>>,
+    cache: FxHashMap<u32, Option<AtlasGlyph>>,
     /// rasterized chrome icons keyed by (icon, box px, stroke in quarter px)
     icon_cache: FxHashMap<(super::icons::Icon, u32, u32), Option<AtlasGlyph>>,
     /// composited grapheme-cluster glyphs, keyed by a string whose first char
@@ -515,17 +526,23 @@ impl GlyphAtlas {
     }
 
     pub fn get(&mut self, key: GlyphKey) -> Option<AtlasGlyph> {
-        if let Some(g) = self.cache.get(&key) {
+        let id = key.cache_id();
+        if let Some(g) = self.cache.get(&id) {
             return *g;
         }
+        self.cache_miss(key, id)
+    }
+
+    #[cold]
+    fn cache_miss(&mut self, key: GlyphKey, id: u32) -> Option<AtlasGlyph> {
         match self.rasterize(key) {
             RasterOutcome::Glyph(g) => {
-                self.cache.insert(key, Some(g));
+                self.cache.insert(id, Some(g));
                 Some(g)
             }
             // nothing to draw — caching None is correct here
             RasterOutcome::Empty => {
-                self.cache.insert(key, None);
+                self.cache.insert(id, None);
                 None
             }
             // the shelf filled: grow 1024 -> 2048, or (already at max) clear and
@@ -536,7 +553,7 @@ impl GlyphAtlas {
                 self.repack_at(MAX_DIM);
                 match self.rasterize(key) {
                     RasterOutcome::Glyph(g) => {
-                        self.cache.insert(key, Some(g));
+                        self.cache.insert(id, Some(g));
                         Some(g)
                     }
                     _ => None,
@@ -1386,6 +1403,22 @@ mod tests {
             .collect();
         let want = [("zero", 1), ("ss01", 1), ("calt", 0), ("cv01", 2)].map(|(t, v)| (t.to_string(), v));
         assert_eq!(tags, want);
+    }
+
+    #[test]
+    fn cache_id_distinguishes_scalar_font_and_style() {
+        use FontId::*;
+        let mut ids = std::collections::HashSet::new();
+        for c in [' ', 'A', 'B', 'é', '語', '🙂', char::MAX] {
+            for font in [Content, Chrome, Small, Label, LabelSmall] {
+                for bold in [false, true] {
+                    for italic in [false, true] {
+                        let key = GlyphKey { font, c, bold, italic };
+                        assert!(ids.insert(key.cache_id()));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
