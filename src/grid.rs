@@ -1980,7 +1980,7 @@ impl Grid {
                 // ED 3 (xterm) additionally erases the saved-lines buffer —
                 // `clear`, `printf '\e[3J'`, and shell clear-scrollback rely on it
                 if mode == 3 {
-                    self.clear_scrollback();
+                    self.discard_scrollback();
                 }
             }
             _ => {}
@@ -2279,12 +2279,24 @@ impl Grid {
         }
     }
 
-    /// erase the saved-lines buffer, keeping the live screen (ED 3 and the
-    /// "clear scrollback" action)
-    pub fn clear_scrollback(&mut self) {
+    /// ED 3 can be part of a rapid output/clear loop; retain reusable storage.
+    fn discard_scrollback(&mut self) {
         self.scrollback.clear();
         self.view_offset = 0;
         self.prune_prompts();
+    }
+
+    /// The explicit "clear scrollback" action also gives back excess capacity.
+    /// Keep a small refill buffer without reallocating for modest histories.
+    pub fn clear_scrollback(&mut self) {
+        self.discard_scrollback();
+        const KEEP: usize = 2048;
+        if self.scrollback.capacity() > 2 * KEEP {
+            self.scrollback.shrink_to(KEEP);
+        }
+        if self.prompts.capacity() > 2 * KEEP {
+            self.prompts.shrink_to(KEEP);
+        }
     }
 
     /// record a kitty virtual (U=1) placement: the cell box placeholder cells
@@ -3042,6 +3054,51 @@ mod tests {
         assert_eq!(g.selected_text((0, 0), (0, 1), false), "aa");
         assert_eq!(g.selected_text((1, 0), (1, 1), false), "bb");
         assert_eq!(g.selected_text((0, 0), (1, 1), false), "aa\nbb");
+    }
+
+    #[test]
+    fn ed3_keeps_reusable_ring_capacity() {
+        let mut g = Grid::new(4, 5);
+        for _ in 0..6200 {
+            g.mark_prompt();
+            g.linefeed();
+        }
+        let capacity = (g.scrollback.capacity(), g.prompts.capacity());
+        g.erase_in_display(3);
+        assert!(g.scrollback.is_empty());
+        assert_eq!((g.scrollback.capacity(), g.prompts.capacity()), capacity);
+    }
+
+    #[test]
+    fn history_clear_releases_large_rings_but_keeps_live_prompts() {
+        let mut g = Grid::new(4, 5);
+        for _ in 0..6200 {
+            g.mark_prompt();
+            g.linefeed();
+        }
+        g.mark_prompt();
+        let base = g.viewport_to_abs(0);
+        let visible: Vec<_> = g
+            .prompt_rows()
+            .filter_map(|(row, exit)| row.checked_sub(g.scrollback.len()).map(|r| (r, exit)))
+            .collect();
+        let history_cap = g.scrollback.capacity();
+        let prompt_cap = g.prompts.capacity();
+        g.scroll_view(12);
+        g.clear_scrollback();
+        assert_eq!(g.view_offset, 0);
+        assert!(g.scrollback.is_empty());
+        assert_eq!(g.abs_base(), base);
+        assert_eq!(g.prompt_rows().collect::<Vec<_>>(), visible);
+        assert!(g.scrollback.capacity() < history_cap);
+        assert!(g.prompts.capacity() < prompt_cap);
+        let small = (g.scrollback.capacity(), g.prompts.capacity());
+        for _ in 0..10 {
+            g.linefeed();
+            g.mark_prompt();
+        }
+        g.clear_scrollback();
+        assert_eq!((g.scrollback.capacity(), g.prompts.capacity()), small);
     }
 
     #[test]
