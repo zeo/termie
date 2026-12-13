@@ -119,6 +119,12 @@ impl Shelf {
         }
     }
 
+    /// End of the last populated row. After a failed wrap cursor_y
+    /// already includes the padding below the previous row.
+    fn used_rows(self) -> u32 {
+        if self.height == 0 { self.cursor_y - PAD } else { self.cursor_y + self.height }
+    }
+
     fn alloc(&mut self, dim: u32, w: u32, h: u32) -> Option<(u32, u32)> {
         if w + PAD * 2 > dim {
             return None;
@@ -214,6 +220,8 @@ pub struct GlyphAtlas {
     pub(super) color_dirty_rect: Option<DirtyRect>,
     mono_shelf: Shelf,
     color_shelf: Shelf,
+    /// Rows from older packs still needing a clear on the same GPU texture.
+    color_clear_rows: u32,
     /// whether system fonts have been scanned into the db yet (lazy)
     system_loaded: bool,
 
@@ -294,6 +302,7 @@ impl GlyphAtlas {
             color_dirty_rect: None,
             mono_shelf: Shelf::new(),
             color_shelf: Shelf::new(),
+            color_clear_rows: 0,
             system_loaded: false,
             cache: FxHashMap::default(),
             icon_cache: FxHashMap::default(),
@@ -502,10 +511,15 @@ impl GlyphAtlas {
         if dim != self.dim {
             self.data = Vec::new();
             self.color_data = Vec::new();
+            self.color_clear_rows = 0;
             self.dim = dim;
         } else {
             self.data.fill(0);
-            self.color_data.fill(0);
+            // The one-shot RGBA allocation can span 16 MiB. Only the
+            // populated prefix needs clearing, even on repeated repacks.
+            let rows = self.color_shelf.used_rows();
+            self.color_data[..(rows * self.dim * 4) as usize].fill(0);
+            self.color_clear_rows = self.color_clear_rows.max(rows);
         }
         self.cache.clear();
         self.icon_cache.clear();
@@ -1212,9 +1226,16 @@ impl GlyphAtlas {
         })
     }
 
+    /// A full refresh includes cleared rows until the write is queued.
+    pub(super) fn color_upload_data(&self) -> &[u8] {
+        let rows = self.color_shelf.used_rows().max(self.color_clear_rows);
+        &self.color_data[..(rows * self.dim * 4) as usize]
+    }
+
     /// Repacking keeps old rows long enough to clear the GPU texture. Once
     /// that upload is queued, an unused color shelf needs no backing at all.
     pub fn finish_color_upload(&mut self) {
+        self.color_clear_rows = 0;
         self.color_dirty = false;
         self.color_dirty_rect = None;
         if self.color_shelf == Shelf::new() {
@@ -1604,6 +1625,34 @@ mod tests {
         assert_eq!(&atlas.color_data[offset..offset + 4], &rgba);
         atlas.finish_color_upload();
         assert_eq!(&atlas.color_data[offset..offset + 4], &rgba);
+    }
+
+    #[test]
+    fn color_repack_keeps_old_rows_until_the_upload() {
+        let mut atlas = GlyphAtlas::new(16.0, 13.0, 1.0, None, 1.32);
+        let row = atlas.dim as usize * 4;
+        assert!(atlas.color_upload_data().is_empty());
+        assert!(atlas.get_image(1, &[45; 4 * 13], 1, 13).is_some());
+        assert_eq!(atlas.color_upload_data().len(), row * 14);
+        atlas.finish_color_upload();
+
+        // A failed wrap still leaves the populated rows to clear.
+        assert!(atlas.alloc_color(atlas.dim - 2 * PAD, atlas.dim).is_none());
+        assert_eq!(atlas.color_upload_data().len(), row * 14);
+        atlas.repack_at(atlas.dim);
+        assert!(atlas.get_image(2, &[78; 4 * 5], 1, 5).is_some());
+        atlas.repack_at(atlas.dim);
+        assert_eq!(atlas.color_upload_data().len(), row * 14);
+        assert!(atlas.color_upload_data().iter().all(|&b| b == 0));
+        assert!(atlas.get_image(3, &[98; 4], 1, 1).is_some());
+        assert_eq!(atlas.color_upload_data().len(), row * 14);
+        atlas.finish_color_upload();
+        assert_eq!(atlas.color_upload_data().len(), row * 2);
+        assert_eq!(&atlas.color_upload_data()[row + 4..row + 8], &[98; 4]);
+
+        atlas.repack_at(atlas.dim);
+        atlas.repack_at(2048);
+        assert!(atlas.color_upload_data().is_empty());
     }
 
     #[test]

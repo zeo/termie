@@ -3353,7 +3353,7 @@ impl Renderer {
         }
         if self.atlas.color_dirty {
             Self::write_atlas_rect(
-                &self.queue, &self.color_texture, &self.atlas.color_data, dim, 4, self.atlas.color_dirty_rect,
+                &self.queue, &self.color_texture, self.atlas.color_upload_data(), dim, 4, self.atlas.color_dirty_rect,
             );
             self.atlas.finish_color_upload();
         }
