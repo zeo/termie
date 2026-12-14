@@ -1061,6 +1061,49 @@ struct PaletteState {
     mode: PaletteMode,
 }
 
+/// A blank picker uses catalogue order without allocating. A nonempty
+/// filter ranks borrowed family names once per navigation step.
+enum FontRows<'a> {
+    All(&'a [String]),
+    Ranked(Vec<(i32, &'a String)>),
+}
+
+impl<'a> FontRows<'a> {
+    fn new(families: &'a [String], query: &str) -> Self {
+        let q = query.trim();
+        if q.is_empty() {
+            return Self::All(families);
+        }
+        let mut scored: Vec<_> = families
+            .iter()
+            .filter_map(|f| fuzzy_score(q, f).map(|s| (s, f)))
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        Self::Ranked(scored)
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::All(families) => families.len(),
+            Self::Ranked(rows) => rows.len(),
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<&'a str> {
+        match self {
+            Self::All(families) => families.get(index).map(String::as_str),
+            Self::Ranked(rows) => rows.get(index).map(|&(_, name)| name.as_str()),
+        }
+    }
+
+    fn into_labels(self) -> Vec<Cow<'static, str>> {
+        match self {
+            Self::All(families) => families.iter().cloned().map(Cow::Owned).collect(),
+            Self::Ranked(rows) => rows.into_iter().map(|(_, f)| Cow::Owned(f.clone())).collect(),
+        }
+    }
+}
+
 /// right-click context menu state: anchor point, hovered item, and what it acts on
 struct PaneMenu {
     x: f32,
@@ -6087,13 +6130,11 @@ impl App {
             mode: PaletteMode::Commands,
         });
         // start the highlight on the current font if it's in the list
-        if let Some(cur) = self.font_pick_orig.as_deref() {
-            let list = self.font_pick_filter("");
-            if let Some(i) = list.iter().position(|f| f.eq_ignore_ascii_case(cur))
-                && let Some(p) = self.font_pick.as_mut()
-            {
-                p.selected = i;
-            }
+        if let Some(cur) = self.font_pick_orig.as_deref()
+            && let Some(i) = self.font_families.iter().position(|f| f.eq_ignore_ascii_case(cur))
+            && let Some(p) = self.font_pick.as_mut()
+        {
+            p.selected = i;
         }
         self.redraw();
     }
@@ -6101,17 +6142,7 @@ impl App {
     /// monospace families matching the picker query (fuzzy, best-first);
     /// empty query returns the full list
     fn font_pick_filter(&self, query: &str) -> Vec<Cow<'static, str>> {
-        let q = query.trim();
-        if q.is_empty() {
-            return self.font_families.iter().cloned().map(Cow::Owned).collect();
-        }
-        let mut scored: Vec<(i32, &String)> = self
-            .font_families
-            .iter()
-            .filter_map(|f| fuzzy_score(q, f).map(|s| (s, f)))
-            .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-        scored.into_iter().map(|(_, f)| Cow::Owned(f.clone())).collect()
+        FontRows::new(&self.font_families, query).into_labels()
     }
 
     fn palette_choices(&self, mode: PaletteMode, query: &str) -> Vec<(Cow<'static, str>, PaletteAction)> {
@@ -6164,15 +6195,27 @@ impl App {
         }
     }
 
-    /// preview the highlighted font without committing (live as you navigate)
-    fn font_pick_preview(&mut self) {
-        let Some(p) = self.font_pick.as_ref() else {
+    /// Move on an arrow key, then preview without committing. Typing and
+    /// hovering set the selection directly and preview it without moving.
+    fn font_pick_preview(&mut self, arrow_down: Option<bool>) {
+        let Some(p) = self.font_pick.as_mut() else {
             return;
         };
-        let list = self.font_pick_filter(&p.query);
-        let Some(name) = list.get(p.selected) else {
+        let rows = FontRows::new(&self.font_families, &p.query);
+        if let Some(down) = arrow_down {
+            let len = rows.len();
+            if len > 0 {
+                p.selected = if down {
+                    (p.selected + 1) % len
+                } else {
+                    (p.selected + len - 1) % len
+                };
+            }
+        }
+        let Some(name) = rows.get(p.selected) else {
             return;
         };
+        drop(rows); // free the ranking before reconfiguring fonts
         if let Some(r) = self.pw.renderer.as_mut() {
             r.set_font_by_name(name);
         }
@@ -6185,7 +6228,9 @@ impl App {
         let orig = self.font_pick_orig.take();
         let picked = self.font_pick.take();
         let chosen = if commit {
-            picked.and_then(|p| self.font_pick_filter(&p.query).into_iter().nth(p.selected)).map(Cow::into_owned)
+            picked
+                .and_then(|p| FontRows::new(&self.font_families, &p.query).get(p.selected))
+                .map(str::to_owned)
         } else {
             None
         };
@@ -11638,7 +11683,7 @@ impl App {
                 if let Some(p) = self.font_pick.as_mut() {
                     p.selected = i;
                 }
-                self.font_pick_preview();
+                self.font_pick_preview(None);
             }
             return;
         }
@@ -12961,28 +13006,14 @@ impl App {
                 Key::Named(NamedKey::Enter) => self.close_font_picker(true),
                 Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::ArrowUp) => {
                     let down = matches!(logical, Key::Named(NamedKey::ArrowDown));
-                    let len = self
-                        .font_pick
-                        .as_ref()
-                        .map(|p| self.font_pick_filter(&p.query).len())
-                        .unwrap_or(0);
-                    if let Some(p) = self.font_pick.as_mut()
-                        && len > 0
-                    {
-                        p.selected = if down {
-                            (p.selected + 1) % len
-                        } else {
-                            (p.selected + len - 1) % len
-                        };
-                    }
-                    self.font_pick_preview();
+                    self.font_pick_preview(Some(down));
                 }
                 Key::Named(NamedKey::Backspace) => {
                     if let Some(p) = self.font_pick.as_mut() {
                         p.query.pop();
                         p.selected = 0;
                     }
-                    self.font_pick_preview();
+                    self.font_pick_preview(None);
                 }
                 _ => {
                     if !self.mods.control_key()
@@ -12996,7 +13027,7 @@ impl App {
                             p.query.push_str(&t);
                             p.selected = 0;
                         }
-                        self.font_pick_preview();
+                        self.font_pick_preview(None);
                     }
                 }
             }
@@ -14910,34 +14941,20 @@ mod tests {
 
     #[test]
     fn font_pick_filter_ranks_and_matches() {
-        let mut app_families =
-            vec!["Cascadia Code".to_string(), "Cascadia Mono".to_string(), "Consolas".to_string(), "JetBrains Mono".to_string()];
-        app_families.sort();
-        // empty query returns the whole list; a query fuzzy-filters + ranks
-        let full = filter_fonts(&app_families, "");
-        assert_eq!(full.len(), 4);
-        // fuzzy (subsequence) matching, so every result must contain the query
-        // chars in order; the two Cascadia families both prefix-match "casc"
-        let casc = filter_fonts(&app_families, "casc");
-        assert_eq!(casc.len(), 2);
-        assert!(casc.iter().all(|f| f.starts_with("Cascadia")));
-        // "jbm" scattered-matches "JetBrains Mono" only
-        assert_eq!(filter_fonts(&app_families, "jbm"), vec!["JetBrains Mono".to_string()]);
-        assert!(filter_fonts(&app_families, "zzz").is_empty());
-    }
+        let families = ["Consolas", "Cascadia Mono", "Cascadia Code", "JetBrains Mono"].map(String::from);
+        let all = FontRows::new(&families, "  ");
+        assert_eq!(all.len(), 4);
+        assert_eq!(all.get(0), Some("Consolas"));
+        assert_eq!(all.get(0).unwrap().as_ptr(), families[0].as_ptr());
+        assert_eq!(all.get(4), None);
 
-    // mirror of App::font_pick_filter without the renderer, for the unit test
-    fn filter_fonts(families: &[String], query: &str) -> Vec<String> {
-        let q = query.trim();
-        if q.is_empty() {
-            return families.to_vec();
-        }
-        let mut scored: Vec<(i32, &String)> = families
-            .iter()
-            .filter_map(|f| fuzzy_score(q, f).map(|s| (s, f)))
-            .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-        scored.into_iter().map(|(_, f)| f.clone()).collect()
+        let filtered = FontRows::new(&families, " casc ");
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered.get(0), Some("Cascadia Code"));
+        assert_eq!(filtered.get(0).unwrap().as_ptr(), families[2].as_ptr());
+        assert_eq!(filtered.into_labels(), ["Cascadia Code", "Cascadia Mono"]);
+        assert_eq!(FontRows::new(&families, "jbm").get(0), Some("JetBrains Mono"));
+        assert_eq!(FontRows::new(&families, "zzz").len(), 0);
     }
 
     #[test]
