@@ -946,9 +946,10 @@ impl Grid {
         let mut match_budget = budget;
         let mut truncated = false;
         let mut budget_exhausted = false;
+        let mut matcher = re.matcher();
         let built = self.each_logical_run_newest(&mut build_budget, re.case_sensitive(), |text, map| {
             let remaining = limit.saturating_sub(out.len());
-            let found = re.find_all(text, &mut match_budget, remaining);
+            let found = matcher.find_all(text, &mut match_budget, remaining);
             for &(s, e) in found.matches.iter().rev() {
                 out.push(self.search_hit(map, s, e));
             }

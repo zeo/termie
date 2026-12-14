@@ -299,37 +299,50 @@ impl Regex {
         }
     }
 
+    pub fn matcher(&self) -> Matcher<'_> {
+        Matcher { re: self, current: Vec::new(), next: Vec::new(), seen: vec![false; self.prog.len()] }
+    }
+}
+
+// One scratch set per scrollback search. Keep both state lists across
+// characters, candidate starts and lines, but never retain a line's text.
+pub struct Matcher<'a> {
+    re: &'a Regex,
+    current: Vec<usize>,
+    next: Vec<usize>,
+    seen: Vec<bool>,
+}
+
+impl Matcher<'_> {
     /// longest match starting exactly at `start`, as the end index; a state-set
     /// walk, so pathological patterns can't blow up exponentially
-    fn match_at(&self, hay: &[char], start: usize, budget: &mut usize) -> Option<usize> {
-        let n = self.prog.len();
-        let mut clist: Vec<usize> = Vec::new();
-        let mut seen = vec![false; n];
-        let mut best: Option<usize> = None;
-        let mut seen0 = vec![false; n];
-        self.add(&mut clist, &mut seen0, 0, start, hay.len());
-        if clist.iter().any(|&pc| matches!(self.prog[pc], Inst::Match)) {
-            best = Some(start);
-        }
+    fn match_at(&mut self, hay: &[char], start: usize, budget: &mut usize) -> Option<usize> {
+        let Self { re, current, next, seen } = self;
+        current.clear();
+        seen.fill(false);
+        re.add(current, seen, 0, start, hay.len());
+        let mut best = None;
         let mut pos = start;
-        while pos < hay.len() && !clist.is_empty() {
-            *budget = budget.saturating_sub(clist.len() + 1);
+        loop {
+            if current.iter().any(|&pc| matches!(re.prog[pc], Inst::Match)) {
+                best = Some(pos);
+            }
+            if pos == hay.len() || current.is_empty() {
+                break;
+            }
+            *budget = budget.saturating_sub(current.len() + 1);
             if *budget == 0 {
                 break;
             }
-            let c = hay[pos];
-            let mut next: Vec<usize> = Vec::new();
-            seen.iter_mut().for_each(|s| *s = false);
-            for &pc in &clist {
-                if self.hit(&self.prog[pc], c) {
-                    self.add(&mut next, &mut seen, pc + 1, pos + 1, hay.len());
+            next.clear();
+            seen.fill(false);
+            for &pc in current.iter() {
+                if re.hit(&re.prog[pc], hay[pos]) {
+                    re.add(next, seen, pc + 1, pos + 1, hay.len());
                 }
             }
             pos += 1;
-            clist = next;
-            if clist.iter().any(|&pc| matches!(self.prog[pc], Inst::Match)) {
-                best = Some(pos);
-            }
+            std::mem::swap(current, next);
         }
         best
     }
@@ -337,7 +350,7 @@ impl Regex {
     /// all non-overlapping leftmost-longest matches as (start, end) char
     /// indexes within the shared work and result limits
     pub fn find_all(
-        &self,
+        &mut self,
         hay: &[char],
         budget: &mut usize,
         limit: usize,
@@ -347,7 +360,7 @@ impl Regex {
         let mut budget_exhausted = false;
         // fast skip: when the program opens with a literal, only attempt
         // starts on that character
-        let first = match self.prog.first() {
+        let first = match self.re.prog.first() {
             Some(Inst::Char(c)) => Some(*c),
             _ => None,
         };
@@ -359,7 +372,7 @@ impl Regex {
             }
             *budget -= 1;
             if let Some(f) = first
-                && norm(self.case, hay[start]) != f
+                && norm(self.re.case, hay[start]) != f
             {
                 start += 1;
                 continue;
@@ -393,7 +406,7 @@ impl Regex {
             // those failed starts in bulk so the shared scrollback budget
             // and its exact exhaustion boundary stay unchanged. A pattern
             // like ^foo|bar opens with Split instead and still scans on.
-            if matches!(self.prog.first(), Some(Inst::Start)) {
+            if matches!(self.re.prog.first(), Some(Inst::Start)) {
                 *budget = budget.saturating_sub(hay.len() - start);
                 budget_exhausted = *budget == 0;
                 break;
@@ -414,13 +427,13 @@ mod tests {
     fn all(pat: &str, hay: &str) -> Vec<(usize, usize)> {
         let re = Regex::compile(pat, false).expect("compiles");
         let chars: Vec<char> = hay.chars().collect();
-        re.find_all(&chars, &mut 1_000_000, usize::MAX).matches
+        re.matcher().find_all(&chars, &mut 1_000_000, usize::MAX).matches
     }
 
     #[test]
     fn case_sensitive_patterns_keep_case() {
         let chars: Vec<char> = "Foo foo FOO".chars().collect();
-        let find = |pat: &str| Regex::compile(pat, true).expect("compiles").find_all(&chars, &mut 1_000_000, usize::MAX).matches;
+        let find = |pat: &str| Regex::compile(pat, true).expect("compiles").matcher().find_all(&chars, &mut 1_000_000, usize::MAX).matches;
         assert_eq!(find("foo"), vec![(4, 7)]);
         assert_eq!(find("F[a-z]+"), vec![(0, 3)]);
         assert_eq!(find("\\w+"), vec![(0, 3), (4, 7), (8, 11)]);
@@ -452,7 +465,7 @@ mod tests {
     fn shorthands_in_classes_match_the_same_sets_as_outside() {
         let hay: Vec<char> = "Abé _93!\tz".chars().collect();
         for case in [false, true] {
-            let find = |pat: &str| Regex::compile(pat, case).expect("compiles").find_all(&hay, &mut 1_000_000, usize::MAX);
+            let find = |pat: &str| Regex::compile(pat, case).expect("compiles").matcher().find_all(&hay, &mut 1_000_000, usize::MAX);
             for escape in [r"\d", r"\D", r"\w", r"\W", r"\s", r"\S"] {
                 assert_eq!(find(&format!("[{escape}]+")), find(&format!("{escape}+")), "{escape}");
             }
@@ -511,7 +524,7 @@ mod tests {
                 .map(|i| alphabet[((seed >> (i * 5)) as usize) % alphabet.len()])
                 .collect();
             if let Some(re) = Regex::compile(&pat, false) {
-                re.find_all(&hay, &mut 10_000, 64);
+                re.matcher().find_all(&hay, &mut 10_000, 64);
             }
         }
     }
@@ -525,13 +538,24 @@ mod tests {
     }
 
     #[test]
+    fn matcher_reuse_resets_states_after_early_exits() {
+        let re = Regex::compile("(ab|x)+", false).unwrap();
+        let mut matcher = re.matcher();
+        let text: Vec<_> = "abxx ab".chars().collect();
+        assert!(matcher.find_all(&text, &mut 4, 10).budget_exhausted);
+        assert!(matcher.find_all(&text, &mut 100, 0).truncated);
+        assert!(matcher.find_all(&['b'], &mut 100, 10).matches.is_empty());
+        assert_eq!(matcher.find_all(&text, &mut 100, 10).matches, [(0, 4), (5, 7)]);
+    }
+
+    #[test]
     fn anchored_search_charges_skipped_starts_after_hits_and_misses() {
         let re = Regex::compile("^x", false).unwrap();
         for (text, cost, hits) in [("xab", 7, vec![(0, 1)]), ("abc", 5, vec![])] {
             let hay: Vec<_> = text.chars().collect();
             for extra in 0..=1 {
                 let mut budget = cost + extra;
-                let found = re.find_all(&hay, &mut budget, 1);
+                let found = re.matcher().find_all(&hay, &mut budget, 1);
                 assert_eq!(found.matches, hits);
                 assert_eq!(found.budget_exhausted, extra == 0);
                 assert_eq!(budget, extra);
@@ -553,7 +577,7 @@ mod tests {
         let re = Regex::compile("(a+)+$", false).expect("compiles");
         let hay: Vec<char> = "a".repeat(5000).chars().chain("b".chars()).collect();
         let mut budget = 10_000usize;
-        let found = re.find_all(&hay, &mut budget, usize::MAX);
+        let found = re.matcher().find_all(&hay, &mut budget, usize::MAX);
         assert_eq!(budget, 0, "the budget stops the scan");
         assert!(found.budget_exhausted);
     }
@@ -562,7 +586,7 @@ mod tests {
     fn result_limit_keeps_the_newest_matches() {
         let re = Regex::compile("x", false).expect("compiles");
         let hay: Vec<char> = "xxxxx".chars().collect();
-        let found = re.find_all(&hay, &mut 100, 3);
+        let found = re.matcher().find_all(&hay, &mut 100, 3);
         assert_eq!(found.matches, vec![(2, 3), (3, 4), (4, 5)]);
         assert!(found.truncated);
         assert!(!found.budget_exhausted);
@@ -573,7 +597,7 @@ mod tests {
         let re = Regex::compile("z", false).expect("compiles");
         let hay: Vec<char> = "aaaaaaaa".chars().collect();
         let mut budget = 3;
-        let found = re.find_all(&hay, &mut budget, usize::MAX);
+        let found = re.matcher().find_all(&hay, &mut budget, usize::MAX);
         assert!(found.matches.is_empty());
         assert!(found.budget_exhausted);
         assert_eq!(budget, 0);
