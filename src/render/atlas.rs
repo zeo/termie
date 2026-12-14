@@ -208,8 +208,8 @@ pub struct GlyphAtlas {
     /// the bundled default content family, used when no override is present
     default_family: &'static str,
 
-    /// Only the populated prefix of rows is backed on the CPU. The texture and
-    /// normalized glyph coordinates still use the full square dimension.
+    /// CPU and GPU mirrors grow by rows. Cached coordinates keep the logical
+    /// square dimension even when a physical texture is shorter.
     pub data: Vec<u8>,
     pub dim: u32,
     pub dirty: bool,
@@ -247,6 +247,8 @@ pub struct GlyphAtlas {
 const PAD: u32 = 1;
 // One row of typical emoji plus padding at normal DPI.
 pub(super) const MIN_COLOR_ROWS: u32 = 32;
+// Room for prewarmed ASCII, window chrome and typical high-DPI prompts.
+pub(super) const MIN_MONO_ROWS: u32 = 128;
 
 /// bold text shapes at least at 700; a heavier configured base keeps winning
 fn bolded(base: Weight) -> Weight {
@@ -1267,6 +1269,10 @@ impl GlyphAtlas {
             top: 0.0,
             color: true,
         })
+    }
+
+    pub(super) fn mono_texture_rows(&self) -> u32 {
+        (self.mono_shelf.used_rows() + PAD).next_power_of_two().max(MIN_MONO_ROWS).min(self.dim)
     }
 
     pub(super) fn color_texture_rows(&self) -> u32 {

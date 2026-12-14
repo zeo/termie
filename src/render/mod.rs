@@ -25,7 +25,7 @@ use icons::Icon;
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Uniforms {
     screen: [f32; 2],
-    _pad: [f32; 2],
+    atlas_scale: [f32; 2],
 }
 
 #[repr(C)]
@@ -1219,10 +1219,15 @@ fn device_descriptor(label: &'static str) -> wgpu::DeviceDescriptor<'static> {
     }
 }
 
-fn atlas_texture(device: &wgpu::Device, dim: u32, color_rows: Option<u32>) -> wgpu::Texture {
-    let (label, format, height) = match color_rows {
-        Some(rows) => ("color-glyph-atlas", wgpu::TextureFormat::Rgba8UnormSrgb, rows),
-        None => ("glyph-atlas", wgpu::TextureFormat::R8Unorm, dim),
+enum AtlasRows {
+    Mono(u32),
+    Color(u32),
+}
+
+fn atlas_texture(device: &wgpu::Device, dim: u32, rows: AtlasRows) -> wgpu::Texture {
+    let (label, format, height) = match rows {
+        AtlasRows::Color(height) => ("color-glyph-atlas", wgpu::TextureFormat::Rgba8UnormSrgb, height),
+        AtlasRows::Mono(height) => ("glyph-atlas", wgpu::TextureFormat::R8Unorm, height),
     };
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
@@ -1437,8 +1442,8 @@ fn build_gpu_resources(
         ..Default::default()
     });
 
-    let color_texture = atlas_texture(device, atlas_dim, Some(atlas::MIN_COLOR_ROWS));
-    let atlas_texture = atlas_texture(device, atlas_dim, None);
+    let color_texture = atlas_texture(device, atlas_dim, AtlasRows::Color(atlas::MIN_COLOR_ROWS));
+    let atlas_texture = atlas_texture(device, atlas_dim, AtlasRows::Mono(atlas::MIN_MONO_ROWS));
     let atlas_bind_group = make_atlas_bind_group(
         device, &atlas_texture, &color_texture, &sampler, &icon_view, &icon_sampler, &color_sampler,
     );
@@ -3390,15 +3395,20 @@ impl Renderer {
         let dim = self.atlas.dim;
         // A short strip covers the first emoji without a texture swap.
         // Grow vertically as needed; a repack can release unused rows.
+        let mono_rows = self.atlas.mono_texture_rows();
         let color_rows = self.atlas.color_texture_rows();
-        let resize_mono = dim != self.atlas_gpu_dim;
-        let resize_color = resize_mono || color_rows != self.color_texture.height();
-        if resize_color {
+        let resize_mono = dim != self.atlas_gpu_dim || mono_rows != self.atlas_texture.height();
+        let resize_color = dim != self.atlas_gpu_dim || color_rows != self.color_texture.height();
+        if resize_mono || resize_color {
             if resize_mono {
-                self.atlas_texture = atlas_texture(&self.device, dim, None);
-                self.atlas_gpu_dim = dim;
+                self.atlas_texture = atlas_texture(&self.device, dim, AtlasRows::Mono(mono_rows));
             }
-            self.color_texture = atlas_texture(&self.device, dim, Some(color_rows));
+            if resize_color {
+                self.color_texture = atlas_texture(&self.device, dim, AtlasRows::Color(color_rows));
+            }
+            self.atlas_gpu_dim = dim;
+            // The screen uniform also carries the two shelf scales.
+            self.uploaded_screen = None;
             self.atlas_bind_group = make_atlas_bind_group(
                 &self.device,
                 &self.atlas_texture,
@@ -3410,9 +3420,10 @@ impl Renderer {
             );
         }
         if self.atlas.dirty {
-            Self::write_atlas_rect(
-                &self.queue, &self.atlas_texture, &self.atlas.data, dim, 1, self.atlas.dirty_rect,
-            );
+            let data = &self.atlas.data;
+            let len = data.len().min((dim * mono_rows) as usize);
+            let rect = if resize_mono { None } else { self.atlas.dirty_rect };
+            Self::write_atlas_rect(&self.queue, &self.atlas_texture, &data[..len], dim, 1, rect);
             self.atlas.dirty = false;
             self.atlas.dirty_rect = None;
         }
@@ -6977,7 +6988,10 @@ impl Renderer {
         }
         let uniforms = Uniforms {
             screen: [screen[0] as f32, screen[1] as f32],
-            _pad: [0.0, 0.0],
+            atlas_scale: [
+                self.atlas_gpu_dim as f32 / self.atlas_texture.height() as f32,
+                self.atlas_gpu_dim as f32 / self.color_texture.height() as f32,
+            ],
         };
         self.queue
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
@@ -8125,7 +8139,17 @@ mod gpu_tests {
             term: &term, rect, focused: true, sel: None, flash: 0.0, link: None,
             theme: None, status: 0, preedit: None,
         }];
+        let first = r.render_rgba(&panes, false, false, false).unwrap();
+        assert_eq!(r.atlas_texture.height(), super::atlas::MIN_MONO_ROWS);
+        // A tall coverage icon forces a mono-only resize. The normal
+        // prompt must retain its cached text UVs and the same pixels.
+        r.atlas.get_icon(super::icons::Icon::Gear, 310, 2.0).unwrap();
+        assert!(r.render_rgba(&panes, false, false, false).unwrap() == first);
+        assert_eq!(r.atlas_texture.height(), 512);
+        assert_eq!(r.color_texture.height(), super::atlas::MIN_COLOR_ROWS);
+        r.set_content_pt(15.0);
         r.render_rgba(&panes, false, false, false).unwrap();
+        assert_eq!(r.atlas_texture.height(), super::atlas::MIN_MONO_ROWS);
         assert!(!r.needs_fallback());
         assert!(!r.needs_startup_fonts(None));
         assert!(!r.needs_startup_fonts(Some(r.font_name())));

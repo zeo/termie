@@ -38,7 +38,7 @@ jobs:
           $defaults = @('shell=cmd', 'update_check=false', 'restore_on_launch=false')
           Write-Host 'Default (warm pool)'
           $defaults | Set-Content $config -Encoding Ascii
-          ./tests/idle/termie.ps1 -ExpectedCmdCount 2
+          ./tests/idle/termie.ps1 -ExpectedCmdCount 2 -CheckOverlap
           ./tests/idle/test-new-tab.ps1 -Expected 'warm pool'
           Write-Host 'Opt-in (warm_pool=false)'
           ($defaults + 'warm_pool=false') | Set-Content $config -Encoding Ascii

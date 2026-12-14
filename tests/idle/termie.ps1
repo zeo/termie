@@ -5,7 +5,8 @@
 param(
     [string]$Exe = (Join-Path $PSScriptRoot '..\..\target\release\termie.exe'),
     [ValidateRange(5,90)][int]$SettleSeconds = 15,
-    [ValidateRange(0,2)][int]$ExpectedCmdCount = 0
+    [ValidateRange(0,2)][int]$ExpectedCmdCount = 0,
+    [switch]$CheckOverlap
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/process-memory.ps1"
@@ -50,6 +51,22 @@ function Assert-Responsive {
         if ($app.HasExited -or $wait.Elapsed.TotalSeconds -gt 20) { throw 'Termie window did not respond' }
         Start-Sleep -Milliseconds 100
     }
+}
+
+function Test-OverlappingRoots([int]$Root) {
+    # Separately sample the harness as an extra root *after* the actual
+    # benchmark. Its tree includes Termie, which must count only once.
+    $live = Measure-IdleMemory -RootId $Root -ExtraRootIds @($PID, $Root, $PID) -Phase 'overlap' -Samples 3
+    foreach ($sample in $live.samples) {
+        $ids = @($sample.members.id | Sort-Object -Unique)
+        $harness = @($sample.members | Where-Object { $_.id -eq $PID -and $_.group -eq 'extra' })
+        if ($ids.Count -ne $sample.members.Count -or $harness.Count -ne 1 -or
+            $sample.totals.app.privateWorkingSet -le 0 -or $sample.totals.children.privateWorkingSet -le 0 -or
+            $sample.totals.extra.privateWorkingSet -le 0) {
+            throw 'Live process tree or extra root was counted incorrectly'
+        }
+    }
+    Write-Output 'Live nested roots and duplicate IDs passed'
 }
 
 function Record-Phase([string]$Phase, [bool]$Minimized) {
@@ -101,6 +118,7 @@ try {
     Assert-Responsive
     Write-Output "Responsive after restore (ms): $($timer.ElapsedMilliseconds)"
     Record-Phase 'restored' $false
+    if ($CheckOverlap) { Test-OverlappingRoots $app.Id }
 } finally {
     if (!$app.HasExited) {
         $null = $app.CloseMainWindow()

@@ -1,6 +1,6 @@
 struct Uniforms {
     screen: vec2<f32>,
-    _pad: vec2<f32>,
+    atlas_scale: vec2<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -48,6 +48,13 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: InstanceIn) -> VsOut {
     var out: VsOut;
     out.clip = vec4<f32>(clip, 0.0, 1.0);
     out.uv = mix(inst.uv_min, inst.uv_max, corner);
+    // Logical square UVs map to the shorter physical shelves. Power-of-two
+    // scaling is exact and only needed per vertex, not on every text pixel.
+    if (inst.kind == 1u) {
+        out.uv.y *= u.atlas_scale.x;
+    } else if (inst.kind == 3u) {
+        out.uv.y *= u.atlas_scale.y;
+    }
     out.color2 = vec4<f32>(0.0);
     // kind 5 carries its bottom color in the uv slots and works in local pixels
     if (inst.kind == 5u) {
@@ -119,11 +126,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // kind 3: color (emoji) glyph from the RGBA atlas; carries its own color,
     // so fg is not applied (only the alpha for the startup fade / opacity)
     if (in.kind == 3u) {
-        // Cached UVs use the square logical atlas. Only the occupied
-        // rows are resident; both dimensions remain powers of two.
-        let size = vec2<f32>(textureDimensions(color_tex));
-        let uv = vec2<f32>(in.uv.x, in.uv.y * (size.x / size.y));
-        let t = textureSample(color_tex, color_samp, uv);
+        let t = textureSample(color_tex, color_samp, in.uv);
         let ca = t.a * in.color.a;
         return vec4<f32>(t.rgb * ca, ca);
     }
