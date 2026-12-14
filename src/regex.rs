@@ -389,6 +389,15 @@ impl Regex {
                 }
                 _ => start += 1,
             }
+            // A leading Start has an empty closure everywhere else. Charge
+            // those failed starts in bulk so the shared scrollback budget
+            // and its exact exhaustion boundary stay unchanged. A pattern
+            // like ^foo|bar opens with Split instead and still scans on.
+            if matches!(self.prog.first(), Some(Inst::Start)) {
+                *budget = budget.saturating_sub(hay.len() - start);
+                budget_exhausted = *budget == 0;
+                break;
+            }
         }
         RegexMatches {
             matches: out.into(),
@@ -513,6 +522,23 @@ mod tests {
         assert_eq!(all("end$", "the end"), vec![(4, 7)]);
         assert_eq!(all("^all$", "all"), vec![(0, 3)]);
         assert!(all("^all$", "not all").is_empty());
+    }
+
+    #[test]
+    fn anchored_search_charges_skipped_starts_after_hits_and_misses() {
+        let re = Regex::compile("^x", false).unwrap();
+        for (text, cost, hits) in [("xab", 7, vec![(0, 1)]), ("abc", 5, vec![])] {
+            let hay: Vec<_> = text.chars().collect();
+            for extra in 0..=1 {
+                let mut budget = cost + extra;
+                let found = re.find_all(&hay, &mut budget, 1);
+                assert_eq!(found.matches, hits);
+                assert_eq!(found.budget_exhausted, extra == 0);
+                assert_eq!(budget, extra);
+            }
+        }
+        assert_eq!(all("^foo|bar", "foo bar"), vec![(0, 3), (4, 7)]);
+        assert_eq!(all("^foo|bar", "xbar"), vec![(1, 4)]);
     }
 
     #[test]
