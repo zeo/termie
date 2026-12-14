@@ -2816,6 +2816,11 @@ impl Renderer {
             .map(|(_, h)| *h)
     }
 
+    /// Transfer the previous frame to the next Find view builder.
+    pub(crate) fn take_find(&mut self) -> Option<FindView> {
+        self.find_view.take()
+    }
+
     pub fn set_find(&mut self, f: Option<FindView>) {
         self.find_view = f;
     }

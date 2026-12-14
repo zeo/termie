@@ -1735,6 +1735,16 @@ fn find_must_follow_focus(
     find_open && !hold && focus_view_changed(before, after)
 }
 
+/// Release an empty or oversized highlight buffer after a resize or
+/// eviction. Keep normal geometric growth between nearby viewport sizes.
+fn trim_find_rects(rects: &mut Vec<(usize, usize, usize, bool)>) {
+    if rects.is_empty() {
+        *rects = Vec::new();
+    } else if rects.capacity() > 4 && rects.len() <= rects.capacity() / 2 {
+        rects.shrink_to(rects.len().next_power_of_two());
+    }
+}
+
 /// after closing a pane that may have lived in a non-viewer tab, the active_tab
 /// index to restore. `None` means leave whatever close already set (viewer was
 /// the owner). when the owner tab was removed, indices after it shift left
@@ -6429,12 +6439,24 @@ impl App {
     }
 
     /// build the renderer's find overlay view
-    fn build_find_view(&self) -> Option<render::FindView> {
+    fn build_find_view(&mut self) -> Option<render::FindView> {
         let f = self.find.as_ref()?;
         if Some(f.owner_pane) != self.active_focused_id() {
             return None;
         }
-        let mut vps = Vec::new();
+        // Reuse storage from the previous frame, never its positions.
+        // Query changes, closing Find and leaving its pane drop the old view.
+        let (query, mut vps) = if f.query.is_empty() {
+            (String::new(), Vec::new())
+        } else {
+            self.pw
+                .renderer
+                .as_mut()
+                .and_then(render::Renderer::take_find)
+                .filter(|view| view.query == f.query)
+                .map_or_else(|| (f.query.clone(), Vec::new()), |view| (view.query, view.matches))
+        };
+        vps.clear();
         let mut retained_count = f.matches.len();
         let mut current = f.current;
         if !f.query.is_empty()
@@ -6474,16 +6496,17 @@ impl App {
                         g.cols
                     }
                     .min(g.cols);
-                    if start < end
-                        && let Some(row) = g.abs_to_viewport(line)
-                    {
+                    if start < end {
+                        // This line has already been clipped to the viewport.
+                        let row = (line - visible.start) as usize;
                         vps.push((row, start, end - start, i == retained_start + current));
                     }
                 }
             }
         }
+        trim_find_rects(&mut vps);
         Some(render::FindView {
-            query: f.query.clone(),
+            query,
             count: retained_count,
             current,
             capped: f.truncated || f.budget_exhausted,
@@ -15572,6 +15595,23 @@ mod tests {
         assert!(!find_must_follow_focus(true, Some((0, 1)), Some((0, 2)), true));
         // after hold clears, a real pane change still recomputes
         assert!(find_must_follow_focus(true, Some((0, 1)), Some((0, 2)), false));
+    }
+
+    #[test]
+    fn find_rect_storage_tracks_the_visible_matches() {
+        let mut rects = vec![(1, 2, 3, true); 4096];
+        rects.truncate(47);
+        trim_find_rects(&mut rects);
+        assert!(rects.capacity() <= 64);
+        assert_eq!(rects.as_slice(), &[(1, 2, 3, true); 47]);
+
+        let ptr = rects.as_ptr();
+        rects.push((2, 0, 3, false));
+        trim_find_rects(&mut rects);
+        assert_eq!(rects.as_ptr(), ptr);
+        rects.clear();
+        trim_find_rects(&mut rects);
+        assert_eq!(rects.capacity(), 0);
     }
 
     #[test]
