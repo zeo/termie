@@ -1,0 +1,38 @@
+name: Windows idle footprint
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['tests/idle/**', '.github/workflows/idle.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: idle-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check sampler accounting
+        shell: powershell
+        run: ./tests/idle/test-process-memory.ps1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: stable
+      - name: Build release
+        run: cargo build --release --locked
+      - name: Sample a real cmd tab and its warm shell
+        shell: powershell
+        timeout-minutes: 4
+        run: |
+          $dir = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'termie'
+          New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+          @('shell=cmd', 'update_check=false') | Set-Content (Join-Path $dir 'config') -Encoding Ascii
+          ./tests/idle/termie.ps1
