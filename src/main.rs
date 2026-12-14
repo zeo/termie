@@ -1061,6 +1061,25 @@ struct PaletteState {
     mode: PaletteMode,
 }
 
+/// Arrows inside a known prefix cannot wrap. Only count the remaining
+/// entries for a boundary or a stale selection after the list changed.
+fn palette_step(selected: usize, down: bool, fixed: usize, tail_len: impl FnOnce() -> usize) -> usize {
+    if down && selected < fixed.saturating_sub(1) {
+        return selected + 1;
+    }
+    if !down && selected > 0 && selected < fixed {
+        return selected - 1;
+    }
+    let len = fixed + tail_len();
+    if len == 0 {
+        selected
+    } else if down {
+        (selected + 1) % len
+    } else {
+        (selected + len - 1) % len
+    }
+}
+
 /// A blank picker uses catalogue order without allocating. A nonempty
 /// filter ranks borrowed family names once per navigation step.
 enum FontRows<'a> {
@@ -6168,6 +6187,21 @@ impl App {
                     .into_iter()
                     .map(|(label, tab)| (Cow::Owned(label), PaletteAction::SelectTab(tab)))
                     .collect()
+            }
+        }
+    }
+
+    fn palette_next(&self, p: &PaletteState, down: bool) -> usize {
+        if !p.query.trim().is_empty() {
+            return palette_step(p.selected, down, 0, || self.palette_choices(p.mode, &p.query).len());
+        }
+        match p.mode {
+            PaletteMode::Tabs => palette_step(p.selected, down, self.pw.tabs.len(), || 0),
+            PaletteMode::Commands => {
+                // In catalog order, recent commands are the only rows whose
+                // count requires walking the focused pane's history.
+                let fixed = all_palette_actions().len() + self.persisted.bookmarks.len() + self.snippets().count();
+                palette_step(p.selected, down, fixed, || self.recent_commands().len())
             }
         }
     }
@@ -13034,7 +13068,7 @@ impl App {
             return true;
         }
         // command palette captures every key while open
-        if self.palette.is_some() {
+        if let Some(p) = self.palette.as_ref() {
             match logical {
                 Key::Named(NamedKey::Escape) => {
                     self.palette = None;
@@ -13050,30 +13084,12 @@ impl App {
                     self.run_palette_choice(mode, &q, sel, event_loop);
                     self.redraw();
                 }
-                Key::Named(NamedKey::ArrowDown) => {
-                    let (mode, query) = self
-                        .palette
-                        .as_ref()
-                        .map(|p| (p.mode, p.query.clone()))
-                        .unwrap_or((PaletteMode::Commands, String::new()));
-                    let len = self.palette_choices(mode, &query).len();
-                    if let Some(p) = self.palette.as_mut()
-                        && len > 0 {
-                            p.selected = (p.selected + 1) % len;
-                        }
-                    self.redraw();
-                }
-                Key::Named(NamedKey::ArrowUp) => {
-                    let (mode, query) = self
-                        .palette
-                        .as_ref()
-                        .map(|p| (p.mode, p.query.clone()))
-                        .unwrap_or((PaletteMode::Commands, String::new()));
-                    let len = self.palette_choices(mode, &query).len();
-                    if let Some(p) = self.palette.as_mut()
-                        && len > 0 {
-                            p.selected = (p.selected + len - 1) % len;
-                        }
+                Key::Named(NamedKey::ArrowDown) | Key::Named(NamedKey::ArrowUp) => {
+                    let down = matches!(logical, Key::Named(NamedKey::ArrowDown));
+                    let selected = self.palette_next(p, down);
+                    if let Some(p) = self.palette.as_mut() {
+                        p.selected = selected;
+                    }
                     self.redraw();
                 }
                 Key::Named(NamedKey::Backspace) => {
@@ -15743,6 +15759,23 @@ mod tests {
         assert!(r.iter().all(|(l, _)| fuzzy_score("split", l).is_some()));
         assert!(r.first().map(|(l, _)| l.starts_with("split")).unwrap_or(false));
         assert_eq!(palette_filter("", std::iter::empty()).len(), all_palette_actions().len());
+    }
+
+    #[test]
+    fn palette_steps_wrap_against_the_current_list() {
+        assert_eq!(palette_step(0, true, 3, || panic!("counted tail")), 1);
+        assert_eq!(palette_step(2, false, 3, || panic!("counted tail")), 1);
+        for fixed in [0, 1, 3, 9] {
+            for tail in [0, 1, 20] {
+                let len = fixed + tail;
+                for i in 0..=len + 3 {
+                    let down = if len == 0 { i } else { (i + 1) % len };
+                    let up = if len == 0 { i } else { (i + len - 1) % len };
+                    assert_eq!(palette_step(i, true, fixed, || tail), down);
+                    assert_eq!(palette_step(i, false, fixed, || tail), up);
+                }
+            }
+        }
     }
 
     #[test]
