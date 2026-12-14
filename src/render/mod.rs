@@ -1202,6 +1202,23 @@ fn build_atlas_bgl(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     })
 }
 
+/// A terminal mostly uses small textures and buffers. Avoid reserving
+/// gaming-sized heaps per window, including on device recovery. This is
+/// a hint for pooled blocks, not a limit on images or swapchain size:
+/// oversized resources can still get their own (releasable) allocations.
+fn device_descriptor(label: &'static str) -> wgpu::DeviceDescriptor<'static> {
+    const MIB: u64 = 1024 * 1024;
+    wgpu::DeviceDescriptor {
+        label: Some(label),
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::default(),
+        memory_hints: wgpu::MemoryHints::Manual {
+            suballocated_device_memory_block_size: 4 * MIB..8 * MIB,
+        },
+        ..Default::default()
+    }
+}
+
 fn atlas_texture(device: &wgpu::Device, dim: u32, color_rows: Option<u32>) -> wgpu::Texture {
     let (label, format, height) = match color_rows {
         Some(rows) => ("color-glyph-atlas", wgpu::TextureFormat::Rgba8UnormSrgb, rows),
@@ -1522,12 +1539,7 @@ impl Renderer {
         };
         crate::timing("  gpu: adapter+surface");
 
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("termie-device"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
-            ..Default::default()
-        }))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&device_descriptor("termie-device")))?;
         crate::timing("  gpu: device");
 
         let caps = surface.get_capabilities(&adapter);
@@ -1624,12 +1636,7 @@ impl Renderer {
             Ok(t) => t,
             Err(_) => try_init(true)?,
         };
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("termie-device"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
-            ..Default::default()
-        }))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&device_descriptor("termie-device")))?;
 
         let caps = surface.get_capabilities(&adapter);
         let format = caps
@@ -2447,6 +2454,16 @@ impl Renderer {
             }
         }
         fonts
+    }
+
+    /// Allocator reservations are not a measure of resident process RAM.
+    pub fn log_gpu_memory(&self) {
+        if let Some(report) = self.device.generate_allocator_report() {
+            crate::timing(&format!(
+                "gpu bytes reserved={} allocated={}",
+                report.total_reserved_bytes, report.total_allocated_bytes,
+            ));
+        }
     }
 
     /// rasterize printable ASCII into the atlas ahead of first content paint
@@ -6987,12 +7004,7 @@ impl Renderer {
             apply_limit_buckets: false,
         }))
         .expect("no gpu adapter for headless render");
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("termie-headless"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
-            ..Default::default()
-        }))
+        let (device, queue) = pollster::block_on(adapter.request_device(&device_descriptor("termie-headless")))
         .expect("headless device");
         Self::new_headless_on(device, queue, width, height, content_pt, chrome_pt, scale)
     }
@@ -8066,12 +8078,7 @@ fn test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
         }))
         .ok()
         .and_then(|adapter| {
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("termie-test-shared"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
-                ..Default::default()
-            }))
+            pollster::block_on(adapter.request_device(&device_descriptor("termie-test-shared")))
             .ok()
         });
         if device.is_none() {

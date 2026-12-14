@@ -5200,6 +5200,11 @@ impl App {
         self.paint();
         window.set_visible(true);
         timing("window shown");
+        if std::env::var_os("TERMIE_TIMING").is_some()
+            && let Some(renderer) = self.pw.renderer.as_ref()
+        {
+            renderer.log_gpu_memory();
+        }
         self.shown = true;
         window.request_redraw();
         if let Some(windows) = more_windows {

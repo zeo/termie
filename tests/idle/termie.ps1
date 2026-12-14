@@ -110,7 +110,7 @@ try {
         }
     }
     $app.Dispose()
-    Get-Content -LiteralPath $timings | Where-Object { $_ -match '^\s*[\d.]+ ms  (process start|window created|renderer ready \(gpu init\)|window shown|first pane output|system fonts scanned)$' }
+    Get-Content -LiteralPath $timings | Where-Object { $_ -match '^\s*[\d.]+ ms  (process start|window created|renderer ready \(gpu init\)|window shown|first pane output|system fonts scanned|gpu bytes reserved=\d+ allocated=\d+)$' }
     Remove-Item -LiteralPath $timings
 }
 # Hash after the measurement to avoid warming the executable before launch.
