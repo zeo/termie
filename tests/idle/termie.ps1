@@ -20,8 +20,13 @@ public static class IdleWindow {
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hwnd, int cmd);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
-    [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr SendMessageTimeout(
         IntPtr hwnd, uint msg, UIntPtr w, IntPtr l, uint flags, uint timeout, out UIntPtr result);
+    public static bool Ping(IntPtr hwnd) {
+        UIntPtr result;
+        return SendMessageTimeout(hwnd, 0, UIntPtr.Zero, IntPtr.Zero, 2, 2000, out result) != IntPtr.Zero;
+    }
 }
 '@
 
@@ -35,10 +40,12 @@ function Assert-Window([bool]$Minimized) {
 }
 
 function Assert-Responsive {
-    $result = [UIntPtr]::Zero
-    # WM_NULL with SMTO_ABORTIFHUNG, outside the measurement window.
-    if ([IdleWindow]::SendMessageTimeout($handle, 0, [UIntPtr]::Zero, [IntPtr]::Zero, 2, 2000, [ref]$result) -eq [IntPtr]::Zero) {
-        throw 'Termie window did not respond'
+    # A software GPU can still be compiling shaders on first display.
+    # Require a successful WM_NULL exchange before measuring anything.
+    $wait = [Diagnostics.Stopwatch]::StartNew()
+    while (![IdleWindow]::Ping($handle)) {
+        if ($app.HasExited -or $wait.Elapsed.TotalSeconds -gt 20) { throw 'Termie window did not respond' }
+        Start-Sleep -Milliseconds 100
     }
 }
 
@@ -58,15 +65,19 @@ $info.FileName = (Resolve-Path -LiteralPath $Exe).Path
 $info.Arguments = '--shell cmd'
 $info.UseShellExecute = $false
 $info.CreateNoWindow = $true
+$timings = [IO.Path]::GetTempFileName()
+$info.EnvironmentVariables['TERMIE_TIMING'] = $timings
 $timer = [Diagnostics.Stopwatch]::StartNew()
 $app = [Diagnostics.Process]::Start($info)
 try {
     do {
         if ($app.HasExited -or $timer.Elapsed.TotalSeconds -gt 45) { throw 'No Termie window: check desktop and GPU support' }
+        # A visible window alone can also be a dialog during GPU setup.
+        $shown = Select-String -LiteralPath $timings -Pattern ' ms  window shown$' -Quiet
         $app.Refresh()
         $handle = $app.MainWindowHandle
-        if (!$handle.ToInt64()) { Start-Sleep -Milliseconds 50 }
-    } until ($handle.ToInt64())
+        if (!$shown -or !$handle.ToInt64()) { Start-Sleep -Milliseconds 50 }
+    } until ($shown -and $handle.ToInt64())
     Assert-Window $false
     Assert-Responsive
     Write-Output "First responsive window (ms): $($timer.ElapsedMilliseconds)"
@@ -91,4 +102,8 @@ try {
         if (!$app.WaitForExit(5000)) { $app.Kill() }
     }
     $app.Dispose()
+    Get-Content -LiteralPath $timings | Where-Object { $_ -match '^\s*[\d.]+ ms  (process start|window created|renderer ready \(gpu init\)|window shown|system fonts scanned)$' }
+    Remove-Item -LiteralPath $timings
 }
+# Hash after the measurement to avoid warming the executable before launch.
+Write-Output ("Binary SHA256: {0}; Windows: {1}; settling: {2}s" -f (Get-FileHash -LiteralPath $info.FileName -Algorithm SHA256).Hash, [Environment]::OSVersion.Version, $SettleSeconds)
