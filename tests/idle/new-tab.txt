@@ -1,0 +1,5 @@
+2500 assert tabs 1
+0 key ctrl+t
+1000 assert tabs 2
+0 assert panes 2
+100 exit

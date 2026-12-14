@@ -4744,6 +4744,12 @@ struct App {
     plugin_subs: Vec<(usize, String)>,
 }
 
+/// The same worker also builds the *first* tab, including backoff
+/// retries. Memory-sensitive users only opt out of the spare.
+fn needs_pool_shell(warm_pool: bool, has_tab: bool) -> bool {
+    warm_pool || !has_tab
+}
+
 impl App {
     fn elevated(&self) -> bool {
         win::is_elevated() || self.cli.admin_shell
@@ -5072,7 +5078,8 @@ impl App {
         // the first-output relayout resizes it before any content is painted (the
         // pty reader only starts at PaneReady, so no 80x24 content is ever shown).
         // only for a bare launch; cli/restore launches install tab one synchronously
-        if self.cli.is_bare() {
+        let expects_tab = has_handoff || first_cwd.is_some() || restored.is_some();
+        if self.cli.is_bare() && needs_pool_shell(self.persisted.warm_pool, expects_tab) {
             self.spawn_pool_shell(80, 24);
         }
 
@@ -5416,6 +5423,9 @@ impl App {
     /// keep one fully-started shell ready so opening a tab feels instant
     fn warm_pool(&mut self) {
         if self.shutting_down || self.pw.renderer.is_none() {
+            return;
+        }
+        if !needs_pool_shell(self.persisted.warm_pool, !self.pw.tabs.is_empty()) {
             return;
         }
         // gave up after repeated spawn failures: stop trying (no CPU burn)
@@ -13579,6 +13589,11 @@ impl ApplicationHandler<UserEvent> for App {
                     // a shell spawned successfully: clear the failure backoff
                     self.warm_fails = 0;
                     self.warm_backoff_until = None;
+                    // A tab may have opened while the first shell was in
+                    // flight. Drop the unused PTY before starting a reader.
+                    if !needs_pool_shell(self.persisted.warm_pool, !self.pw.tabs.is_empty()) {
+                        return;
+                    }
                     // start reading now that we own it; refresh scrollback in case
                     // it changed while the shell was spawning
                     self.start_reader(&mut pane);
@@ -14462,6 +14477,14 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spare_shell_setting_never_suppresses_the_first_tab() {
+        assert!(needs_pool_shell(false, false));
+        assert!(needs_pool_shell(true, false));
+        assert!(needs_pool_shell(true, true));
+        assert!(!needs_pool_shell(false, true));
+    }
 
     #[cfg(not(windows))]
     #[test]

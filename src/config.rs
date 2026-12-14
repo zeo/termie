@@ -18,6 +18,8 @@ pub struct Persisted {
     pub copy_on_select: bool,
     pub shell: ShellKind,
     pub load_profile: bool,
+    /// Keep a spare shell after the first tab is ready.
+    pub warm_pool: bool,
     pub close_action: CloseAction,
     pub right_click: RightClick,
     pub backend: render::BackendChoice,
@@ -116,6 +118,7 @@ impl Default for Persisted {
             copy_on_select: false,
             shell: ShellKind::Auto,
             load_profile: false,
+            warm_pool: true,
             close_action: CloseAction::Quit,
             right_click: RightClick::Menu,
             backend: render::BackendChoice::Auto,
@@ -188,6 +191,9 @@ pub fn render(p: &Persisted) -> String {
     let _ = writeln!(s, "copy_on_select={}", p.copy_on_select);
     let _ = writeln!(s, "shell={}", p.shell.label());
     let _ = writeln!(s, "load_profile={}", p.load_profile);
+    if !p.warm_pool {
+        let _ = writeln!(s, "warm_pool=false");
+    }
     let _ = writeln!(s, "close_action={}", p.close_action.label());
     let _ = writeln!(s, "right_click={}", p.right_click.label());
     let _ = writeln!(s, "backend={}", p.backend.label());
@@ -329,6 +335,7 @@ pub fn parse(text: &str) -> Persisted {
             "copy_on_select" => set_bool(&mut p.copy_on_select, k, v),
             "shell" => p.shell = ShellKind::from_label(v),
             "load_profile" => set_bool(&mut p.load_profile, k, v),
+            "warm_pool" => set_bool(&mut p.warm_pool, k, v),
             "close_action" => p.close_action = CloseAction::from_label(v),
             "right_click" => p.right_click = RightClick::from_label(v),
             "backend" => p.backend = render::BackendChoice::from_label(v),
@@ -755,6 +762,14 @@ mod tests {
         assert_eq!(font_weight_from_label("1000"), Some(900));
         assert_eq!(font_weight_from_label("55"), Some(100));
         assert_eq!(font_weight_from_label("heavyish"), None);
+    }
+
+    #[test]
+    fn spare_shell_is_opt_out_and_survives_settings_writes() {
+        assert!(parse("").warm_pool);
+        assert!(parse("warm_pool=unknown").warm_pool);
+        assert!(!render(&parse("warm_pool=true")).contains("warm_pool="));
+        assert!(!parse(&render(&parse("warm_pool=off"))).warm_pool);
     }
 
     #[test]

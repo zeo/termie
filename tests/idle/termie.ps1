@@ -4,7 +4,8 @@
 # One visible cmd tab + the configured warm pool; no borrowed Termie instance.
 param(
     [string]$Exe = (Join-Path $PSScriptRoot '..\..\target\release\termie.exe'),
-    [ValidateRange(5,90)][int]$SettleSeconds = 15
+    [ValidateRange(5,90)][int]$SettleSeconds = 15,
+    [ValidateRange(0,2)][int]$ExpectedCmdCount = 0
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/process-memory.ps1"
@@ -12,6 +13,7 @@ $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT') { throw 'A real Windows session is required' }
 if (Get-Process -Name termie -ErrorAction SilentlyContinue) { throw 'Termie is already running' }
 
+if (!('IdleWindow' -as [type])) {
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -29,6 +31,7 @@ public static class IdleWindow {
     }
 }
 '@
+}
 
 function Assert-Window([bool]$Minimized) {
     $owner = [uint32]0
@@ -53,8 +56,9 @@ function Record-Phase([string]$Phase, [bool]$Minimized) {
     Start-Sleep -Seconds $SettleSeconds
     $report = Measure-IdleMemory -RootId $app.Id -Phase $Phase -Verify { Assert-Window $Minimized }
     foreach ($sample in $report.samples) {
-        if (!($sample.members | Where-Object { $_.group -eq 'children' -and $_.name -eq 'cmd.exe' })) {
-            throw 'The expected shell is missing'
+        $shells = @($sample.members | Where-Object { $_.group -eq 'children' -and $_.name -eq 'cmd.exe' })
+        if (!$shells.Count -or ($ExpectedCmdCount -and $shells.Count -ne $ExpectedCmdCount)) {
+            throw "Unexpected number of cmd shells: $($shells.Count)"
         }
     }
     $report | ConvertTo-Json -Depth 9 -Compress
@@ -99,7 +103,10 @@ try {
 } finally {
     if (!$app.HasExited) {
         $null = $app.CloseMainWindow()
-        if (!$app.WaitForExit(5000)) { $app.Kill() }
+        if (!$app.WaitForExit(5000)) {
+            $app.Kill()
+            if (!$app.WaitForExit(5000)) { throw 'Termie did not exit' }
+        }
     }
     $app.Dispose()
     Get-Content -LiteralPath $timings | Where-Object { $_ -match '^\s*[\d.]+ ms  (process start|window created|renderer ready \(gpu init\)|window shown|system fonts scanned)$' }

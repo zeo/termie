@@ -28,11 +28,19 @@ jobs:
           toolchain: stable
       - name: Build release
         run: cargo build --release --locked
-      - name: Sample a real cmd tab and its warm shell
+      - name: Compare cmd with and without a spare shell
         shell: powershell
-        timeout-minutes: 4
+        timeout-minutes: 10
         run: |
           $dir = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'termie'
           New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
-          @('shell=cmd', 'update_check=false') | Set-Content (Join-Path $dir 'config') -Encoding Ascii
-          ./tests/idle/termie.ps1
+          $config = Join-Path $dir 'config'
+          $defaults = @('shell=cmd', 'update_check=false', 'restore_on_launch=false')
+          Write-Host 'Default (warm pool)'
+          $defaults | Set-Content $config -Encoding Ascii
+          ./tests/idle/termie.ps1 -ExpectedCmdCount 2
+          ./tests/idle/test-new-tab.ps1 -Expected 'warm pool'
+          Write-Host 'Opt-in (warm_pool=false)'
+          ($defaults + 'warm_pool=false') | Set-Content $config -Encoding Ascii
+          ./tests/idle/termie.ps1 -ExpectedCmdCount 1
+          ./tests/idle/test-new-tab.ps1 -Expected 'fresh spawn'
