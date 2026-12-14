@@ -243,6 +243,8 @@ pub struct GlyphAtlas {
 }
 
 const PAD: u32 = 1;
+// One row of typical emoji plus padding at normal DPI.
+pub(super) const MIN_COLOR_ROWS: u32 = 32;
 
 /// bold text shapes at least at 700; a heavier configured base keeps winning
 fn bolded(base: Weight) -> Weight {
@@ -1224,6 +1226,10 @@ impl GlyphAtlas {
             top: 0.0,
             color: true,
         })
+    }
+
+    pub(super) fn color_texture_rows(&self) -> u32 {
+        (self.color_shelf.used_rows() + PAD).next_power_of_two().max(MIN_COLOR_ROWS).min(self.dim)
     }
 
     /// A full refresh includes cleared rows until the write is queued.

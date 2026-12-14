@@ -119,7 +119,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // kind 3: color (emoji) glyph from the RGBA atlas; carries its own color,
     // so fg is not applied (only the alpha for the startup fade / opacity)
     if (in.kind == 3u) {
-        let t = textureSample(color_tex, color_samp, in.uv);
+        // Cached UVs use the square logical atlas. Only the occupied
+        // rows are resident; both dimensions remain powers of two.
+        let size = vec2<f32>(textureDimensions(color_tex));
+        let uv = vec2<f32>(in.uv.x, in.uv.y * (size.x / size.y));
+        let t = textureSample(color_tex, color_samp, uv);
         let ca = t.a * in.color.a;
         return vec4<f32>(t.rgb * ca, ca);
     }

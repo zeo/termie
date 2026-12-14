@@ -1202,42 +1202,38 @@ fn build_atlas_bgl(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     })
 }
 
-/// create the R8 coverage atlas + RGBA color atlas at `dim` and the 6-entry
-/// atlas bind group over them (reusing the fixed icon view + the three
-/// samplers). shared by from_parts and the 1024 -> 2048 grow so the layout can
-/// never drift between the two
+fn atlas_texture(device: &wgpu::Device, dim: u32, color_rows: Option<u32>) -> wgpu::Texture {
+    let (label, format, height) = match color_rows {
+        Some(rows) => ("color-glyph-atlas", wgpu::TextureFormat::Rgba8UnormSrgb, rows),
+        None => ("glyph-atlas", wgpu::TextureFormat::R8Unorm, dim),
+    };
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: dim, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+/// Rebind either shelf independently so the first emoji doesn't invalidate
+/// the mono texture and force a re-upload of all the text.
 fn make_atlas_bind_group(
     device: &wgpu::Device,
-    dim: u32,
+    mono_texture: &wgpu::Texture,
+    color_texture: &wgpu::Texture,
     sampler: &wgpu::Sampler,
     icon_view: &wgpu::TextureView,
     icon_sampler: &wgpu::Sampler,
     color_sampler: &wgpu::Sampler,
-) -> (wgpu::Texture, wgpu::Texture, wgpu::BindGroup) {
-    let atlas_texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("glyph-atlas"),
-        size: wgpu::Extent3d { width: dim, height: dim, depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::R8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    let atlas_view = atlas_texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let color_texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("color-glyph-atlas"),
-        size: wgpu::Extent3d { width: dim, height: dim, depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
+) -> wgpu::BindGroup {
+    let atlas_view = mono_texture.create_view(&wgpu::TextureViewDescriptor::default());
     let color_view = color_texture.create_view(&wgpu::TextureViewDescriptor::default());
     let bgl = build_atlas_bgl(device);
-    let atlas_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("atlas-bg"),
         layout: &bgl,
         entries: &[
@@ -1248,8 +1244,7 @@ fn make_atlas_bind_group(
             wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&color_view) },
             wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(color_sampler) },
         ],
-    });
-    (atlas_texture, color_texture, atlas_bind_group)
+    })
 }
 
 /// the cell render pipeline (shader + layout + premultiplied-alpha blend),
@@ -1345,9 +1340,8 @@ struct GpuResources {
     color_sampler: wgpu::Sampler,
 }
 
-/// build every device-owned gpu handle from a device + queue. atlas/color
-/// textures are sized to `atlas_dim`; the cpu glyph bitmaps upload separately
-/// via upload_atlas (the caller flags the atlas dirty after a rebuild)
+/// Build the device-owned handles. The first upload after a rebuild
+/// restores both shelves from the CPU bitmaps, including any color data.
 fn build_gpu_resources(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -1426,8 +1420,11 @@ fn build_gpu_resources(
         ..Default::default()
     });
 
-    let (atlas_texture, color_texture, atlas_bind_group) =
-        make_atlas_bind_group(device, atlas_dim, &sampler, &icon_view, &icon_sampler, &color_sampler);
+    let color_texture = atlas_texture(device, atlas_dim, Some(atlas::MIN_COLOR_ROWS));
+    let atlas_texture = atlas_texture(device, atlas_dim, None);
+    let atlas_bind_group = make_atlas_bind_group(
+        device, &atlas_texture, &color_texture, &sampler, &icon_view, &icon_sampler, &color_sampler,
+    );
 
     let atlas_bgl = build_atlas_bgl(device);
     let pipeline = build_cell_pipeline(device, &uniform_bgl, &atlas_bgl, format);
@@ -3361,24 +3358,28 @@ impl Renderer {
     }
 
     fn upload_atlas(&mut self) {
-        // the atlas grew (1024 -> 2048): recreate the gpu textures + bind group
-        // at the new dim before uploading. repack_at already flagged a full
-        // re-upload, so the writes below repopulate the fresh textures this call
-        if self.atlas.dim != self.atlas_gpu_dim {
-            let (at, ct, bg) = make_atlas_bind_group(
+        let dim = self.atlas.dim;
+        // A short strip covers the first emoji without a texture swap.
+        // Grow vertically as needed; a repack can release unused rows.
+        let color_rows = self.atlas.color_texture_rows();
+        let resize_mono = dim != self.atlas_gpu_dim;
+        let resize_color = resize_mono || color_rows != self.color_texture.height();
+        if resize_color {
+            if resize_mono {
+                self.atlas_texture = atlas_texture(&self.device, dim, None);
+                self.atlas_gpu_dim = dim;
+            }
+            self.color_texture = atlas_texture(&self.device, dim, Some(color_rows));
+            self.atlas_bind_group = make_atlas_bind_group(
                 &self.device,
-                self.atlas.dim,
+                &self.atlas_texture,
+                &self.color_texture,
                 &self.sampler,
                 &self.icon_view,
                 &self.icon_sampler,
                 &self.color_sampler,
             );
-            self.atlas_texture = at;
-            self.color_texture = ct;
-            self.atlas_bind_group = bg;
-            self.atlas_gpu_dim = self.atlas.dim;
         }
-        let dim = self.atlas.dim;
         if self.atlas.dirty {
             Self::write_atlas_rect(
                 &self.queue, &self.atlas_texture, &self.atlas.data, dim, 1, self.atlas.dirty_rect,
@@ -3387,9 +3388,13 @@ impl Renderer {
             self.atlas.dirty_rect = None;
         }
         if self.atlas.color_dirty {
-            Self::write_atlas_rect(
-                &self.queue, &self.color_texture, self.atlas.color_upload_data(), dim, 4, self.atlas.color_dirty_rect,
-            );
+            // On a replacement texture re-upload all surviving glyphs,
+            // not just this frame's dirt. Obsolete rows may extend beyond
+            // the new texture after a repack and don't need clearing.
+            let data = self.atlas.color_upload_data();
+            let len = data.len().min((dim * color_rows * 4) as usize);
+            let rect = if resize_color { None } else { self.atlas.color_dirty_rect };
+            Self::write_atlas_rect(&self.queue, &self.color_texture, &data[..len], dim, 4, rect);
             self.atlas.finish_color_upload();
         }
     }
@@ -8094,9 +8099,21 @@ mod gpu_tests {
         r.prewarm_glyphs();
         let plain = r.render_rgba(&[], false, false, true).unwrap();
         assert!(r.atlas.color_data.is_empty());
+        assert_eq!(r.color_texture.height(), super::atlas::MIN_COLOR_ROWS);
         r.set_background_image(Some((vec![191; 4 * 8 * 8], 8, 8)), 1.0);
         let color = r.render_rgba(&[], false, false, true).unwrap();
         assert!(plain != color);
+        assert_eq!(r.color_texture.height(), super::atlas::MIN_COLOR_ROWS);
+
+        // Allocate taller rows without changing the displayed image. Its
+        // cached UVs and text must survive an independent color resize.
+        let key = crate::image::alloc_key();
+        assert!(r.atlas.get_image(key, &[127; 4 * 100], 1, 100).is_some());
+        assert!(r.render_rgba(&[], false, false, true).unwrap() == color);
+        assert_eq!(r.color_texture.height(), 128);
+        r.set_content_pt(15.0);
+        assert!(r.render_rgba(&[], false, false, true).unwrap() == color);
+        assert_eq!(r.color_texture.height(), super::atlas::MIN_COLOR_ROWS);
         r.atlas.color_dirty = true;
         r.atlas.color_dirty_rect = None;
         assert!(r.render_rgba(&[], false, false, true).unwrap() == color);
@@ -8109,10 +8126,17 @@ mod gpu_tests {
         let center = (48 * 160 + 80) * 4;
         assert_eq!(&grown[center..center + 4], &color[center..center + 4]);
         assert_eq!(r.atlas_gpu_dim, 2048);
+        assert_eq!(r.color_texture.width(), 2048);
         r.set_background_image(None, 1.0);
-        r.set_content_pt(15.0);
+        r.set_content_pt(14.0);
         assert!(r.render_rgba(&[], false, false, true).unwrap() == plain);
         assert_eq!(r.atlas.color_data.capacity(), 0);
+        assert_eq!(r.color_texture.height(), super::atlas::MIN_COLOR_ROWS);
+
+        r.set_background_image(Some((vec![191; 4 * 8 * 8], 8, 8)), 1.0);
+        let restored = r.render_rgba(&[], false, false, true).unwrap();
+        assert_eq!(&restored[center..center + 4], &color[center..center + 4]);
+        assert_eq!(r.color_texture.width(), 2048);
     }
 
     // validate shader.wgsl through naga's front-end without a window — catches
