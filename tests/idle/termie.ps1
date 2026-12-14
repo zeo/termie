@@ -75,16 +75,17 @@ $timer = [Diagnostics.Stopwatch]::StartNew()
 $app = [Diagnostics.Process]::Start($info)
 try {
     do {
-        if ($app.HasExited -or $timer.Elapsed.TotalSeconds -gt 45) { throw 'No Termie window: check desktop and GPU support' }
+        if ($app.HasExited -or $timer.Elapsed.TotalSeconds -gt 45) { throw 'Termie window or shell output missing: check desktop, GPU and shell support' }
         # A visible window alone can also be a dialog during GPU setup.
         $shown = Select-String -LiteralPath $timings -Pattern ' ms  window shown$' -Quiet
+        $output = Select-String -LiteralPath $timings -Pattern ' ms  first pane output$' -Quiet
         $app.Refresh()
         $handle = $app.MainWindowHandle
-        if (!$shown -or !$handle.ToInt64()) { Start-Sleep -Milliseconds 50 }
-    } until ($shown -and $handle.ToInt64())
+        if (!$shown -or !$output -or !$handle.ToInt64()) { Start-Sleep -Milliseconds 50 }
+    } until ($shown -and $output -and $handle.ToInt64())
     Assert-Window $false
     Assert-Responsive
-    Write-Output "First responsive window (ms): $($timer.ElapsedMilliseconds)"
+    Write-Output "Responsive window with shell output (ms): $($timer.ElapsedMilliseconds)"
     Record-Phase 'visible' $false
 
     if (![IdleWindow]::ShowWindowAsync($handle, 6)) { throw 'Could not request minimize' }
@@ -109,7 +110,7 @@ try {
         }
     }
     $app.Dispose()
-    Get-Content -LiteralPath $timings | Where-Object { $_ -match '^\s*[\d.]+ ms  (process start|window created|renderer ready \(gpu init\)|window shown|system fonts scanned)$' }
+    Get-Content -LiteralPath $timings | Where-Object { $_ -match '^\s*[\d.]+ ms  (process start|window created|renderer ready \(gpu init\)|window shown|first pane output|system fonts scanned)$' }
     Remove-Item -LiteralPath $timings
 }
 # Hash after the measurement to avoid warming the executable before launch.

@@ -194,6 +194,7 @@ enum UserEvent {
     Exited { id: usize },
     /// a pool shell finished spawning on a worker thread (None = spawn failed)
     PaneReady(Option<Box<Pane>>),
+    FallbackFontsReady(WindowId),
     /// a plugin process emitted a protocol message (id = plugin index)
     Plugin { id: usize, msg: plugin::PluginMsg, _permit: EventPermit },
     /// the marketplace catalog finished fetching on a worker thread (Ok with
@@ -6140,7 +6141,7 @@ impl App {
     /// reverted on Esc. reuses the command-palette overlay box
     fn open_font_picker(&mut self) {
         if self.font_families.is_empty() {
-            // the system-font scan is deferred to about_to_wait; force it now
+            // the system-font scan is demand-driven; force it now
             // so the very first open still has the full list
             if let Some(r) = self.pw.renderer.as_mut() {
                 r.ensure_system_fonts();
@@ -7046,6 +7047,21 @@ impl App {
             match r.render(&views, *focused, *maximized, false) {
                 Ok(()) => present_now = Some(Instant::now()),
                 Err(e) => log::error!("render error: {e:#}"),
+            }
+            if r.needs_fallback()
+                && !(self.system_fonts_pending && r.needs_startup_fonts(persisted.font.as_deref()))
+                && let Some(window) = pw.window.as_ref()
+            {
+                let id = window.id();
+                let proxy = self.proxy.clone();
+                r.scan_fallbacks(move || {
+                    let _ = proxy.send_event(UserEvent::FallbackFontsReady(id));
+                });
+                // No worker could be started. Resolve once on the current
+                // thread instead of retrying the spawn on every frame.
+                if r.needs_fallback() && r.ensure_system_fonts() {
+                    window.request_redraw();
+                }
             }
         }
         // input-to-photon + frame-interval sampling for the latency hud
@@ -13246,6 +13262,7 @@ impl ApplicationHandler<UserEvent> for App {
                             if !p.ready {
                                 p.ready = true;
                                 newly_ready = true;
+                                timing("first pane output");
                                 // a --drive clock starts at the first output so
                                 // scripts never race a cold shell
                                 if let Some(d) = self.drive.as_mut()
@@ -13582,6 +13599,16 @@ impl ApplicationHandler<UserEvent> for App {
                 // main window: same keep-viewer path so find stays on the
                 // tab the user is looking at while a background shell dies
                 self.close_pane_keeping_viewer(id, event_loop);
+            }
+            UserEvent::FallbackFontsReady(id) => {
+                if let Some(pw) = self.pane_window_for_mut(id)
+                    && let Some(r) = pw.renderer.as_mut()
+                    && r.ensure_system_fonts()
+                    && let Some(window) = pw.window.as_ref()
+                {
+                    window.request_redraw();
+                    timing("system fonts scanned");
+                }
             }
             UserEvent::PaneReady(pane) => {
                 self.pending_warm = self.pending_warm.saturating_sub(1);
@@ -13982,13 +14009,14 @@ impl ApplicationHandler<UserEvent> for App {
                     r.prewarm_glyphs();
                 }
             }
-            // scan system fonts once, deferred until the first shell is on screen
-            // so the prompt appears before this (event-loop-blocking) scan rather
-            // than after it; enables the font picker + non-Latin fallbacks
+            // Resolve a configured system font after the shell appears.
+            // Bundled fonts need no scan until a fallback or picker is used.
             if self.system_fonts_pending && !self.pw.tabs.is_empty() {
                 self.system_fonts_pending = false;
                 let want = self.persisted.font.clone();
-                let scanned = if let Some(r) = self.pw.renderer.as_mut() {
+                let scanned = if let Some(r) = self.pw.renderer.as_mut()
+                    && r.needs_startup_fonts(want.as_deref())
+                {
                     let s = r.ensure_system_fonts();
                     // a persisted system font couldn't resolve before the scan;
                     // apply it now that the db has it
@@ -14007,8 +14035,8 @@ impl ApplicationHandler<UserEvent> for App {
                     // re-rasterized fallbacks, and any font switch all show
                     self.relayout_all();
                     self.redraw();
+                    timing("system fonts scanned");
                 }
-                timing("system fonts scanned");
             }
             // spawn enabled plugins once, deferred off the boot path so a window
             // with no/disabled plugins pays nothing at startup

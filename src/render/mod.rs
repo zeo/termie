@@ -2456,6 +2456,18 @@ impl Renderer {
         self.atlas.prewarm_ascii();
     }
 
+    pub fn needs_startup_fonts(&self, desired: Option<&str>) -> bool {
+        self.font_name() == "monospace" || desired.is_some_and(|f| !self.font_name().eq_ignore_ascii_case(f))
+    }
+
+    pub fn needs_fallback(&self) -> bool {
+        self.atlas.needs_fallback()
+    }
+
+    pub fn scan_fallbacks(&mut self, wake: impl FnOnce() + Send + 'static) {
+        self.atlas.scan_fallbacks(wake);
+    }
+
     /// scan system fonts once (deferred off startup) so the font picker can
     /// offer them and so non-Latin glyphs have fallbacks. cheap no-op after the
     /// first call. returns true if it scanned now
@@ -8087,6 +8099,30 @@ mod gpu_tests {
     // (validation tests skip rather than fail)
     fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
         super::test_device()
+    }
+
+    #[test]
+    fn bundled_prompt_and_window_chrome_need_no_system_scan() {
+        let Some((mut r, _guard)) = super::headless_for_tests(1000, 640, 1.0) else {
+            return;
+        };
+        r.settle_reveal();
+        r.set_cursor_blink(false);
+        r.prewarm_glyphs();
+        r.set_tabs(vec!["cmd".into()], 0);
+        let rect = r.content_rect();
+        let (_, _, cols, rows) = r.pane_metrics(rect);
+        let mut term = super::Terminal::new(rows, cols);
+        vte::Parser::new().advance(&mut term, b"C:\\Users\\test> git status\r\nOn branch main\r\nC:\\Users\\test>");
+        let panes = [super::PaneView {
+            term: &term, rect, focused: true, sel: None, flash: 0.0, link: None,
+            theme: None, status: 0, preedit: None,
+        }];
+        r.render_rgba(&panes, false, false, false).unwrap();
+        assert!(!r.needs_fallback());
+        assert!(!r.needs_startup_fonts(None));
+        assert!(!r.needs_startup_fonts(Some(r.font_name())));
+        assert!(r.needs_startup_fonts(Some("Consolas")));
     }
 
     #[test]

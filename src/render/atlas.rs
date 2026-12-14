@@ -224,6 +224,8 @@ pub struct GlyphAtlas {
     color_clear_rows: u32,
     /// whether system fonts have been scanned into the db yet (lazy)
     system_loaded: bool,
+    fallback_requested: bool,
+    font_scan: Option<std::sync::mpsc::Receiver<cosmic_text::fontdb::Database>>,
 
     cache: FxHashMap<u32, Option<AtlasGlyph>>,
     /// rasterized chrome icons keyed by (icon, box px, stroke in quarter px)
@@ -306,6 +308,8 @@ impl GlyphAtlas {
             color_shelf: Shelf::new(),
             color_clear_rows: 0,
             system_loaded: false,
+            fallback_requested: false,
+            font_scan: None,
             cache: FxHashMap::default(),
             icon_cache: FxHashMap::default(),
             cluster_cache: FxHashMap::default(),
@@ -438,6 +442,31 @@ impl GlyphAtlas {
                 .all(|glyph| glyph.font_id == face_id && glyph.glyph_id != 0)
     }
 
+    /// Scalar misses and complex clusters may need installed faces.
+    /// Keep a normal prompt on the small bundled database.
+    pub(super) fn needs_fallback(&self) -> bool {
+        !self.system_loaded && self.fallback_requested && self.font_scan.is_none()
+    }
+
+    /// Scan a clone to preserve existing face IDs and let the event loop
+    /// keep drawing and reading input. The picker can also consume the
+    /// same result, even if it opens before the wakeup arrives.
+    pub(super) fn scan_fallbacks(&mut self, wake: impl FnOnce() + Send + 'static) {
+        if !self.needs_fallback() {
+            return;
+        }
+        let mut db = self.font_system.db().clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        if std::thread::Builder::new().name("termie-fonts".into()).spawn(move || {
+            db.load_system_fonts();
+            if tx.send(db).is_ok() {
+                wake();
+            }
+        }).is_ok() {
+            self.font_scan = Some(rx);
+        }
+    }
+
     /// scan system fonts into the db on first call (deferred off the startup
     /// path). returns true only on the call that actually did the scan, so the
     /// caller can refresh anything derived from the font list
@@ -446,13 +475,19 @@ impl GlyphAtlas {
             return false;
         }
         self.system_loaded = true;
-        self.font_system.db_mut().load_system_fonts();
+        if let Some(db) = self.font_scan.take().and_then(|rx| rx.recv().ok()) {
+            *self.font_system.db_mut() = db;
+        } else {
+            self.font_system.db_mut().load_system_fonts();
+        }
         true
     }
 
     /// drop cached missing-glyph (tofu) entries so they re-rasterize against
     /// fonts that have since been loaded; keeps already-packed glyphs intact
     pub fn invalidate_missing(&mut self) {
+        // A pre-scan cluster may be a partial shape, not just None.
+        self.cluster_cache.clear();
         let before = self.cache.len();
         self.cache.retain(|_, v| v.is_some());
         if self.cache.len() != before {
@@ -677,7 +712,12 @@ impl GlyphAtlas {
         let content = key.font == FontId::Content;
         let mut shaped = match self.shape_char_image(text, m.family, weight, key.italic, content) {
             Some(i) => i,
-            None => return RasterOutcome::Empty,
+            None => {
+                if !key.c.is_whitespace() {
+                    self.fallback_requested = true;
+                }
+                return RasterOutcome::Empty;
+            }
         };
         // a text-presentation-default symbol (emoji-variation-sequences narrow
         // base; a VS16 would have made an emoji cluster instead) that font
@@ -813,6 +853,7 @@ impl GlyphAtlas {
         if let Some(g) = self.cluster_cache.get(self.cluster_key.as_str()) {
             return *g;
         }
+        self.fallback_requested = true;
         match self.rasterize_cluster(text, bold, italic) {
             RasterOutcome::Glyph(g) => {
                 let key = self.cluster_key.clone();
@@ -1539,6 +1580,29 @@ mod tests {
     }
 
     #[test]
+    fn fallback_scan_preserves_bundled_faces_and_refreshes_clusters() {
+        let mut atlas = GlyphAtlas::new(16.0, 13.0, 1.0, None, 1.32);
+        atlas.prewarm_ascii();
+        assert!(!atlas.needs_fallback());
+        let face = atlas.font_system.db().faces().next().unwrap();
+        let id = face.id;
+        let name = face.post_script_name.clone();
+        let _ = atlas.get_cluster("e\u{301}", false, false);
+        assert!(atlas.needs_fallback());
+        let (tx, rx) = std::sync::mpsc::channel();
+        atlas.scan_fallbacks(move || tx.send(()).unwrap());
+        assert!(!atlas.needs_fallback());
+        atlas.scan_fallbacks(|| panic!("must not launch a duplicate scan"));
+        rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+        assert!(atlas.load_system_fonts());
+        assert!(!atlas.load_system_fonts());
+        atlas.invalidate_missing();
+        assert!(atlas.cluster_cache.is_empty());
+        assert_eq!(atlas.font_system.db().face(id).unwrap().post_script_name, name);
+        assert!(!atlas.needs_fallback());
+    }
+
+    #[test]
     fn missing_symbol_recovers_after_system_font_scan() {
         let mut atlas = GlyphAtlas::new(16.0, 13.0, 1.0, None, 1.32);
         assert!(
@@ -1552,6 +1616,7 @@ mod tests {
                 .is_none(),
             "glyph zero must not render as a tofu bitmap"
         );
+        assert!(atlas.needs_fallback());
         let key = GlyphKey {
             font: FontId::Content,
             c: '\u{2738}',
