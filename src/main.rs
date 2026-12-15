@@ -332,12 +332,19 @@ impl Pane {
     }
 
     fn write_user_input(&mut self, bytes: &[u8]) -> bool {
+        self.write_user_input_bytes(Cow::Borrowed(bytes))
+    }
+
+    fn write_user_input_bytes(&mut self, bytes: Cow<'_, [u8]>) -> bool {
         if self.read_only {
             return true;
         }
-        let submits_command = submits_shell_command(self.term.bracketed_paste, bytes);
+        let submits_command = submits_shell_command(self.term.bracketed_paste, &bytes);
         let was_prompt = submits_command && self.at_integrated_shell_prompt();
-        let queued = self.pty.write(bytes);
+        let queued = match bytes {
+            Cow::Borrowed(bytes) => self.pty.write(bytes),
+            Cow::Owned(bytes) => self.pty.write_owned(bytes),
+        };
         if queued && was_prompt {
             self.term.cmd_running = true;
             self.status = PaneStatus::Running;
@@ -6748,6 +6755,7 @@ impl App {
             // a crafted clipboard carrying its own end-bracket could close the
             // paste early and run the rest as keystrokes; strip the sequence
             let sanitized = normalized.replace("\x1b[201~", "");
+            bytes = Vec::with_capacity(sanitized.len() + 12);
             bytes.extend_from_slice(b"\x1b[200~");
             bytes.extend_from_slice(sanitized.as_bytes());
             bytes.extend_from_slice(b"\x1b[201~");
@@ -6767,6 +6775,8 @@ impl App {
                 action: ConfirmAction::PasteBytes { pane: id, bytes },
             });
             self.redraw();
+        } else if bracketed {
+            self.send_paste_input(id, Cow::Owned(bytes));
         } else {
             self.send_paste_bytes(id, &bytes);
         }
@@ -6774,6 +6784,10 @@ impl App {
 
     /// write already-encoded paste bytes to a pane by id
     fn send_paste_bytes(&mut self, pane: usize, bytes: &[u8]) {
+        self.send_paste_input(pane, Cow::Borrowed(bytes));
+    }
+
+    fn send_paste_input(&mut self, pane: usize, bytes: Cow<'_, [u8]>) {
         if Some(pane) == self.active_focused_id() && self.focused_read_only() {
             self.show_notice("pane is read-only");
             return;
@@ -6784,7 +6798,7 @@ impl App {
         {
             // pasting is input: snap a history-scrolled view to the bottom
             p.term.grid.view_offset = 0;
-            p.write_user_input(bytes)
+            p.write_user_input_bytes(bytes)
         } else {
             true
         };

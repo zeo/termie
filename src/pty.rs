@@ -63,18 +63,29 @@ impl InputQueue {
     }
 
     fn try_push(&self, bytes: &[u8]) -> bool {
-        if bytes.len() > MAX_PTY_WRITE_QUEUE_BYTES {
+        self.try_push_with(bytes.len(), || bytes.to_vec())
+    }
+
+    fn try_push_owned(&self, bytes: Vec<u8>) -> bool {
+        let n = bytes.len();
+        self.try_push_with(n, || {
+            if bytes.capacity() == n { bytes } else { bytes.as_slice().to_vec() }
+        })
+    }
+
+    fn try_push_with(&self, len: usize, make: impl FnOnce() -> Vec<u8>) -> bool {
+        if len > MAX_PTY_WRITE_QUEUE_BYTES {
             return false;
         }
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.closed
             || state.pending.len() == MAX_PTY_WRITE_QUEUE_ITEMS
-            || state.bytes > MAX_PTY_WRITE_QUEUE_BYTES - bytes.len()
+            || state.bytes > MAX_PTY_WRITE_QUEUE_BYTES - len
         {
             return false;
         }
-        state.bytes += bytes.len();
-        state.pending.push_back(bytes.to_vec());
+        state.bytes += len;
+        state.pending.push_back(make());
         // The sole writer waits only on an empty queue, under this same lock.
         // Wake it for the first packet of a burst, not for each queued byte.
         if state.pending.len() == 1 {
@@ -662,6 +673,10 @@ impl Pty {
     /// input order is preserved and the ui thread never blocks on the pipe
     pub fn write(&mut self, bytes: &[u8]) -> bool {
         queue_write(&self.writer_queue, bytes)
+    }
+
+    pub fn write_owned(&mut self, bytes: Vec<u8>) -> bool {
+        self.writer_queue.try_push_owned(bytes)
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16, cell_w: u16, cell_h: u16) {
