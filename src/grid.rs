@@ -314,6 +314,10 @@ impl Line {
 
     /// cells before the trailing run of default cells
     fn used_len(&self) -> usize {
+        // a known blank row in default colors has no text to keep
+        if self.blank && self.cells.first().is_none_or(Cell::is_default) {
+            return 0;
+        }
         self.iter().rposition(|c| !c.is_default()).map_or(0, |i| i + 1)
     }
 
@@ -2232,7 +2236,9 @@ impl Grid {
                     // History gets an exact copy of the text. The full-width
                     // buffer stays on screen as the new blank row.
                     let kept = Line { blank: false, cells: line[..used].to_vec(), wrapped: false };
-                    line[..used].fill(Cell::default());
+                    line.cells[..used].fill(Cell::default());
+                    // every cell is default again, as after reset_blank
+                    line.blank = true;
                     drop(self.push_scrollback(kept));
                     continue;
                 }
@@ -3009,6 +3015,7 @@ mod tests {
         before.sort();
         assert_eq!(now, before);
         assert!(g.lines.iter().all(|l| l.len() == 8 && l.capacity() == 8));
+        assert_eq!(g.lines[1].erased_bg(), Some(Color::DefaultBg));
         assert_eq!(g.scrollback.len(), 2);
         assert_eq!(g.scrollback[0].iter().map(|c| c.c).collect::<String>(), "ab");
         assert_eq!(g.scrollback[0].capacity(), 2);
@@ -3022,6 +3029,9 @@ mod tests {
         g.linefeed();
         assert_eq!(g.scrollback[1].len(), 6);
         assert_eq!(g.scrollback[1][5], red);
+        // the row left on screen is known blank, so painting can skip it
+        assert!(g.lines[1].iter().all(|c| *c == Cell::default()));
+        assert_eq!(g.lines[1].erased_bg(), Some(Color::DefaultBg));
     }
 
     #[test]
