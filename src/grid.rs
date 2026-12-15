@@ -1686,6 +1686,11 @@ impl Grid {
                 } else {
                     let skip = evicted.saturating_sub(start) * new_cols;
                     rewrap_rows(rows, skip, len, new_cols, &mut np);
+                    // Only the final segment is a hard row; all earlier
+                    // segments in this group keep full width.
+                    if np.len() <= history {
+                        np.last_mut().unwrap().compact_history();
+                    }
                 }
             }
             while let Some(&(prompt_li, offset, idx, kind)) = prompt_offsets.get(next_prompt) {
@@ -1733,11 +1738,6 @@ impl Grid {
         let rows = target_rows;
         let live_start = np.len().saturating_sub(rows);
         self.lines = np.split_off(live_start);
-        // rewrapped rows were built at full width; the fast path above
-        // already left its rows compact, so this only touches padded ones
-        for line in &mut np {
-            line.compact_history();
-        }
         self.scrollback = np.into();
         while self.lines.len() < rows {
             self.lines.push(blank_line(new_cols));
