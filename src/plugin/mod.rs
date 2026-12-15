@@ -276,13 +276,9 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         let marker = std::env::temp_dir().join(format!("termie-plugin-child-{}-{nonce}", std::process::id()));
-        let command = format!("sleep 60 & printf %s \"$!\" > '{}' && wait", marker.display());
+        let command = format!("sleep 60 & printf '%s\\n' \"$!\" > '{}' && wait", marker.display());
         let mut plugin = Plugin::spawn("test", "/bin/sh", &["-c".into(), command], None, |_| {}).expect("spawn plugin");
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !marker.exists() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let child_pid: u32 = std::fs::read_to_string(&marker).expect("child pid").parse().expect("numeric child pid");
+        let child_pid = crate::tests::wait_for_child_pid(&marker, Duration::from_secs(1));
         plugin.kill();
         let deadline = Instant::now() + Duration::from_secs(1);
         while std::path::Path::new(&format!("/proc/{child_pid}")).exists() && Instant::now() < deadline {

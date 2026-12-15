@@ -14511,6 +14511,26 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
 
+    /// Shell redirection creates the file before printf writes the pid.
+    /// Wait for a complete line, not just the directory entry.
+    #[cfg(unix)]
+    pub(crate) fn wait_for_child_pid(marker: &Path, timeout: Duration) -> u32 {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match std::fs::read_to_string(marker) {
+                Ok(text) => {
+                    if let Some(pid) = text.strip_suffix('\n') {
+                        return pid.parse().expect("numeric child pid");
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => panic!("read child pid: {e}"),
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for child pid");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn spare_shell_setting_never_suppresses_the_first_tab() {
         assert!(needs_pool_shell(false, false));
