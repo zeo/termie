@@ -466,13 +466,14 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
         0x5be0cd19,
     ];
     let bitlen = (data.len() as u64).wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bitlen.to_be_bytes());
-    for block in msg.as_chunks::<64>().0 {
+    let (blocks, tail) = data.as_chunks::<64>();
+    let mut pad = [0u8; 128];
+    pad[..tail.len()].copy_from_slice(tail);
+    pad[tail.len()] = 0x80;
+    let used = if tail.len() < 56 { 64 } else { 128 };
+    pad[used - 8..used].copy_from_slice(&bitlen.to_be_bytes());
+    let last = pad[..used].as_chunks::<64>().0;
+    for block in blocks.iter().chain(last) {
         let mut w = [0u32; 64];
         for (i, c) in block.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
