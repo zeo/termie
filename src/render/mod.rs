@@ -3995,11 +3995,10 @@ impl Renderer {
             let mut liga_until = 0usize;
             let mut liga_strip: Option<Instance> = None;
             let mut ph_prev: Option<PhPrev> = None;
-            // Backgrounds and match highlights are already down. Skip blank
-            // tails, but keep decorations, cursor and transient overlays.
-            let overlay = sel_norm.is_some_and(|(s, e, _)| r >= s.0 && r <= e.0)
-                || link.is_some_and(|(lr, _, _)| r == lr);
-            let end = if overlay {
+            // The hovered URL still needs its underline. Selection can
+            // cover all trailing blank cells in one pass after the ink.
+            let selected_row = sel_norm.filter(|(s, e, _)| r >= s.0 && r <= e.0);
+            let end = if link.is_some_and(|(lr, _, _)| r == lr) {
                 grid.cols
             } else {
                 let cells = &line[..line.len().min(grid.cols)];
@@ -4010,6 +4009,7 @@ impl Renderer {
                             || cell.attrs.underline() != crate::grid::UnderlineStyle::None
                             || cell.attrs.strike()
                             || cell.attrs.overline()
+                            || (selected_row.is_some() && cell.attrs.hidden())
                     })
                     .map_or(0, |col| col + 1);
                 if show_cursor && r == crow { ink.max((ccol + 1).min(grid.cols)) } else { ink }
@@ -4276,6 +4276,23 @@ impl Renderer {
                         let oy_l = (ascent - em_px * 0.88).round().max(0.0);
                         Self::push_rect(out, x, y + oy_l, cell_w, t, deco, 1.0);
                     }
+                }
+            }
+            // Keep the original draw order: a glyph can overhang the
+            // next cell, so only batch the tail past ink and the cursor.
+            if end < grid.cols && let Some((s, e, block)) = selected_row {
+                let (lo, hi) = if block {
+                    (s.1.min(e.1), s.1.max(e.1))
+                } else {
+                    (if r == s.0 { s.1 } else { 0 }, if r == e.0 { e.1 } else { grid.cols })
+                };
+                let start = lo.max(end);
+                let stop = hi.saturating_add(1).min(grid.cols);
+                if start < stop {
+                    Self::push_rect(
+                        out, ox + start as f32 * cell_w, oy + r as f32 * cell_h,
+                        (stop - start) as f32 * cell_w, cell_h, sel_col, 0.9,
+                    );
                 }
             }
         }
@@ -7536,6 +7553,41 @@ mod tests {
     }
 
     #[test]
+    fn selected_blank_rows_clip_linear_and_reversed_block_spans() {
+        let mut term = Terminal::new(3, 10);
+        term.grid.cursor.visible = false;
+        let mut atlas = GlyphAtlas::new(14.0, 12.5, 1.0, None, 1.32);
+        let m = atlas.metrics(FontId::Content);
+        let palette = Palette::from_theme(ThemeId::Instrument);
+        let mut draw = |term: &Terminal, sel| {
+            let mut out = Vec::new();
+            Renderer::draw_grid(
+                &mut atlas, &palette, &mut out, term, 0.0, 0.0, true, 1.0, 1.0, 2.0,
+                CursorShape::Block, Some(sel), None, &[], true, 1.0, true,
+            );
+            out.iter()
+                .filter(|i| i.kind == 0 && i.color[3] == 0.9)
+                .map(|i| (i.pos[1] / m.cell_h, i.pos[0] / m.cell_w, i.size[0] / m.cell_w))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            draw(&term, ((2, 1), (0, 7), false)),
+            [(0.0, 7.0, 3.0), (1.0, 0.0, 10.0), (2.0, 0.0, 2.0)]
+        );
+        assert_eq!(
+            draw(&term, ((2, 1), (0, 7), true)),
+            [(0.0, 1.0, 7.0), (1.0, 1.0, 7.0), (2.0, 1.0, 7.0)]
+        );
+        // Concealed spaces break the run. The empty right half still
+        // paints to the last column even with an out-of-range endpoint.
+        vte::Parser::new().advance(&mut term, b" \x1b[8m  \x1b[0m");
+        assert_eq!(
+            draw(&term, ((0, 0), (0, usize::MAX), false)),
+            [(0.0, 0.0, 1.0), (0.0, 3.0, 7.0)]
+        );
+    }
+
+    #[test]
     fn equal_background_cells_share_one_run() {
         let (out, cell_w) = draw_backgrounds(b"\x1b[41m   \x1b[0m", 6);
         assert_eq!(out.len(), 1);
@@ -8120,6 +8172,32 @@ mod gpu_tests {
     // (validation tests skip rather than fail)
     fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
         super::test_device()
+    }
+
+    #[test]
+    fn selected_padding_matches_individual_cells_in_the_frame() {
+        let Some((mut r, _guard)) = super::headless_for_tests(960, 240, 1.25) else {
+            return;
+        };
+        r.settle_reveal();
+        r.set_cursor_blink(false);
+        r.set_min_contrast(7.0);
+        let rect = r.content_rect();
+        let (_, _, cols, rows) = r.pane_metrics(rect);
+        let mut term = super::Terminal::new(rows, cols);
+        vte::Parser::new().advance(&mut term, b"git \x1b[4m   \x1b[0;8m \x1b[0m \x1b[44m      \x1b[0m");
+        let mut pane = super::PaneView {
+            term: &term, rect, focused: true, sel: Some(((0, 1), (0, cols - 3), false)),
+            flash: 0.0, link: None, theme: None, status: 0, preedit: None,
+        };
+        let merged = r.render_rgba(std::slice::from_ref(&pane), true, false, false).unwrap();
+        let count = r.scratch.len();
+        // An empty link span forces the ordinary per-cell overlay path
+        // without adding a visible underline.
+        pane.link = Some((0, cols, cols));
+        let individual = r.render_rgba(&[pane], true, false, false).unwrap();
+        assert!(r.scratch.len() > count);
+        assert!(individual == merged);
     }
 
     #[test]
