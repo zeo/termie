@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// process-global, monotonic key assigned to each decoded image so the GPU atlas
@@ -17,15 +18,21 @@ pub fn alloc_key() -> u64 {
     NEXT_KEY.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Destination bounds for a raster that needs shrinking.
+pub(crate) fn scaled_size(w: u32, h: u32, max_side: u32) -> (u32, u32) {
+    let scale = max_side as f32 / w.max(h) as f32;
+    let nw = ((w as f32 * scale).round() as u32).max(1);
+    let nh = ((h as f32 * scale).round() as u32).max(1);
+    (nw, nh)
+}
+
 /// box-downscale an RGBA image so its long side is at most `max_side`,
 /// preserving aspect; the input comes back untouched when it already fits
 pub fn downscale_rgba(rgba: &[u8], w: u32, h: u32, max_side: u32) -> (Vec<u8>, u32, u32) {
     if w <= max_side && h <= max_side {
         return (rgba.to_vec(), w, h);
     }
-    let scale = max_side as f32 / w.max(h) as f32;
-    let nw = ((w as f32 * scale).round() as u32).max(1);
-    let nh = ((h as f32 * scale).round() as u32).max(1);
+    let (nw, nh) = scaled_size(w, h, max_side);
     // Each output row samples the same source columns. Precompute the
     // horizontal bounds once; non-integer ratios intentionally overlap.
     let spans: Vec<_> = (0..nw).map(|x| {
@@ -76,6 +83,15 @@ pub struct Image {
 }
 
 impl Image {
+    fn same_pixels(&self, other: &Self) -> bool {
+        if self.width != other.width || self.height != other.height {
+            return false;
+        }
+        // A changing status line can differ only at the bottom. Check
+        // the tail cheaply, but always verify all bytes before sharing.
+        self.rgba.last_chunk::<16>() == other.rgba.last_chunk::<16>() && self.rgba == other.rgba
+    }
+
     /// A window owns its decoded background. If it already fits, hand
     /// the original pixels directly to the renderer rather than cloning.
     pub fn into_fitted(self, max_side: u32) -> (Vec<u8>, u32, u32) {
@@ -193,7 +209,7 @@ struct Pending {
 
 #[derive(Default)]
 pub struct ImageStore {
-    images: HashMap<u32, Image>,
+    images: HashMap<u32, Arc<Image>>,
     /// insertion order of `images` ids, for simple oldest-first eviction
     order: Vec<u32>,
     /// in-progress chunked (m=1) transmissions keyed by image id
@@ -311,8 +327,21 @@ impl ImageStore {
     }
 
     fn store(&mut self, id: u32, mut img: Image) {
-        img.key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
-        if self.images.insert(id, img).is_none() {
+        // A preview redraw may reuse its ID or transmit the same pixels
+        // under a new one. Check one candidate only, never the full store.
+        // Sharing immutable pixels and their atlas key must not merge IDs
+        // or change eviction order, byte accounting or deletion semantics.
+        let previous = self.images.get(&id).or_else(|| {
+            self.order.last().and_then(|last| self.images.get(last))
+        });
+        let stored = match previous {
+            Some(prev) if prev.same_pixels(&img) => Arc::clone(prev),
+            _ => {
+                img.key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
+                Arc::new(img)
+            }
+        };
+        if self.images.insert(id, stored).is_none() {
             self.order.push(id);
         }
         while self.order.len() > MAX_IMAGES
@@ -328,7 +357,7 @@ impl ImageStore {
     }
 
     pub fn get(&self, id: u32) -> Option<&Image> {
-        self.images.get(&id)
+        self.images.get(&id).map(AsRef::as_ref)
     }
 
     /// the stored image ids inside [lo, hi], for a ranged delete's free pass
@@ -711,6 +740,32 @@ mod tests {
         assert!(s.transmit(0, 32, 1, 2, true, None, &[1, 2, 3, 4]).is_none()); // more=true
         let (id, _) = s.transmit(0, 0, 0, 0, false, None, &[5, 6, 7, 8]).expect("completes");
         assert_eq!(s.get(id).unwrap().rgba, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn identical_previews_share_pixels_not_ids_or_eviction_budget() {
+        let mut s = ImageStore::default();
+        let data = vec![1; 64];
+        let first = s.insert(4, 4, data.clone());
+        let second = s.insert(4, 4, data.clone());
+        assert_ne!(first, second);
+        assert!(std::ptr::eq(s.get(first).unwrap(), s.get(second).unwrap()));
+        assert_eq!(s.total_bytes(), 128);
+        let original_key = s.get(first).unwrap().key;
+        let reshaped = s.insert(8, 2, data.clone());
+        assert_ne!(s.get(reshaped).unwrap().key, original_key);
+
+        // A retransmit can select an older ID. Equal tails alone don't match.
+        s.transmit(first, 32, 4, 4, false, None, &data);
+        assert_eq!(s.get(first).unwrap().key, original_key);
+        let mut changed = data.clone();
+        changed[20] = 9;
+        s.transmit(first, 32, 4, 4, false, None, &changed);
+        assert_ne!(s.get(first).unwrap().key, original_key);
+        assert_eq!(s.get(first).unwrap().rgba, changed);
+        s.delete(first);
+        assert_eq!(s.get(second).unwrap().rgba, data);
+        assert_eq!(s.get(second).unwrap().key, original_key);
     }
 
     // the store keeps at most MAX_IMAGES, evicting oldest-first by insertion order

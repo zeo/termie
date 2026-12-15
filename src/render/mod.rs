@@ -3770,20 +3770,20 @@ impl Renderer {
             let Some(img) = term.images.get(p.image_id) else {
                 continue;
             };
-            let Some(g) = atlas.get_image(img.key, &img.rgba, img.width, img.height) else {
-                continue;
-            };
+            // Reject offscreen placements before they can allocate color
+            // storage or spend the frame's repack on an invisible image.
+            let (iw, ih) = (img.width as f32, img.height as f32);
             // a client-requested cell box (kitty c=/r=) scales the image; one
             // axis alone keeps the aspect ratio, per the protocol
             let (disp_w, disp_h) = match (p.cols, p.rows) {
-                (0, 0) => (g.width, g.height),
+                (0, 0) => (iw, ih),
                 (c, 0) => {
                     let w = c as f32 * cell_w;
-                    (w, w * g.height / g.width.max(1.0))
+                    (w, w * ih / iw.max(1.0))
                 }
                 (0, r) => {
                     let h = r as f32 * cell_h;
-                    (h * g.width / g.height.max(1.0), h)
+                    (h * iw / ih.max(1.0), h)
                 }
                 (c, r) => (c as f32 * cell_w, r as f32 * cell_h),
             };
@@ -3792,6 +3792,9 @@ impl Renderer {
             // and a placement scrolled partly above the top shows its lower rows
             let top_y = grid.screen_row_signed(p.abs_line) as f32 * cell_h;
             let Some((vis_top, vis_h, uf0, uf1)) = clip_image_v(top_y, disp_h, content_h) else {
+                continue;
+            };
+            let Some(g) = atlas.get_image(img.key, &img.rgba, img.width, img.height) else {
                 continue;
             };
             let uspan = g.uv_max[1] - g.uv_min[1];
@@ -3829,19 +3832,17 @@ impl Renderer {
         let Some(img) = term.images.get(image_id) else {
             return;
         };
-        let Some(g) = atlas.get_image(img.key, &img.rgba, img.width, img.height) else {
-            return;
-        };
+        let (iw, ih) = (img.width as f32, img.height as f32);
         // U=1 wants c=/r=; a zero axis falls back to the image's natural cell size
-        let vc = if vc > 0 { vc as f32 } else { (g.width / cell_w).ceil().max(1.0) };
-        let vr = if vr > 0 { vr as f32 } else { (g.height / cell_h).ceil().max(1.0) };
+        let vc = if vc > 0 { vc as f32 } else { (iw / cell_w).ceil().max(1.0) };
+        let vr = if vr > 0 { vr as f32 } else { (ih / cell_h).ceil().max(1.0) };
         let (row, col) = (row as f32, col as f32);
         if row >= vr || col >= vc {
             return;
         }
         let (bw, bh) = (vc * cell_w, vr * cell_h);
-        let scale = (bw / g.width.max(1.0)).min(bh / g.height.max(1.0));
-        let (fw, fh) = (g.width * scale, g.height * scale);
+        let scale = (bw / iw.max(1.0)).min(bh / ih.max(1.0));
+        let (fw, fh) = (iw * scale, ih * scale);
         let (fx, fy) = ((bw - fw) / 2.0, (bh - fh) / 2.0);
         // this cell's rect in box coordinates, clipped to the fitted image
         let (cx0, cy0) = (col * cell_w, row * cell_h);
@@ -3852,6 +3853,9 @@ impl Renderer {
         if ix1 <= ix0 || iy1 <= iy0 {
             return;
         }
+        let Some(g) = atlas.get_image(img.key, &img.rgba, img.width, img.height) else {
+            return;
+        };
         let (us, vs) = (g.uv_max[0] - g.uv_min[0], g.uv_max[1] - g.uv_min[1]);
         out.push(Instance {
             pos: [x + ix0 - cx0, y + iy0 - cy0],
@@ -7632,6 +7636,33 @@ mod tests {
         let mut deceptive = LinkPreview::new("https://evil-example.com/path");
         deceptive.fit(12);
         assert_eq!(deceptive.fitted, "evil-e\u{2026}e.com");
+    }
+
+    #[test]
+    fn clipped_placements_and_letterbox_tiles_do_not_allocate_the_color_shelf() {
+        let mut term = Terminal::new(4, 8);
+        let id = term.images.insert(1600, 5, vec![215; 1600 * 5 * 4]);
+        term.grid.place_image_at(id, 0, 0, 2, 2, 0);
+        term.grid.set_virtual_placement(id, 8, 4);
+        for _ in 0..5 {
+            term.grid.linefeed();
+        }
+
+        let mut atlas = GlyphAtlas::new(14.0, 12.5, 1.0, None, 1.32);
+        let mut out = Vec::new();
+        Renderer::push_image_placements(&mut atlas, &mut out, &term, 0.0, 0.0, 10.0, 20.0, false);
+        Renderer::push_placeholder_tile(&mut atlas, &mut out, &term, id, 0, 0, 0.0, 0.0, 10.0, 20.0);
+        assert!(out.is_empty());
+        assert!(atlas.color_data.is_empty());
+
+        // Scroll one row back into view. The placement is now half visible.
+        term.grid.scroll_view(1);
+        Renderer::push_image_placements(&mut atlas, &mut out, &term, 0.0, 0.0, 10.0, 20.0, false);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].size, [20.0, 20.0]);
+        assert!(!atlas.color_data.is_empty());
+        Renderer::push_placeholder_tile(&mut atlas, &mut out, &term, id, 1, 0, 0.0, 0.0, 10.0, 20.0);
+        assert_eq!(out.len(), 2);
     }
 
     #[test]

@@ -1198,14 +1198,20 @@ impl GlyphAtlas {
         const MAX_PACK: u32 = 2048 - PAD * 2;
         let needed = (w as usize).saturating_mul(h as usize).saturating_mul(4);
         if (w > MAX_PACK || h > MAX_PACK) && w > 0 && h > 0 && rgba.len() >= needed {
+            // If another image has already used the repack budget, test
+            // the scaled bounds on a copy of the shelf before allocating
+            // pixels. A temporary miss must not be cached across frames.
+            if self.image_repacked_this_frame {
+                let (sw, sh) = crate::image::scaled_size(w, h, MAX_PACK);
+                let mut shelf = self.color_shelf;
+                shelf.alloc(self.dim, sw, sh)?;
+            }
             let (scaled, sw, sh) = crate::image::downscale_rgba(rgba, w, h, MAX_PACK);
-            let packed = self.get_image(key, &scaled, sw, sh).map(|mut g| {
-                g.width = w as f32;
-                g.height = h as f32;
-                g
-            });
-            self.image_cache.insert(key, packed);
-            return packed;
+            let mut glyph = self.get_image(key, &scaled, sw, sh)?;
+            glyph.width = w as f32;
+            glyph.height = h as f32;
+            self.image_cache.insert(key, Some(glyph));
+            return Some(glyph);
         }
         match self.pack_image(rgba, w, h) {
             ImagePack::Ok(g) => {
@@ -1834,6 +1840,20 @@ mod tests {
         assert!(a2.get_image(21, &big2, side, side).is_some(), "the packed one still serves");
         a2.begin_frame();
         assert!(a2.get_image(22, &big2, side, side).is_some(), "next frame it gets its turn");
+
+        // A downscaled placement that lost this frame's repack budget
+        // must not get stuck as a permanent cache miss. Placeholder tiles
+        // can ask for the same key repeatedly within that frame.
+        let wide = vec![20; 3000 * 600 * 4];
+        let shelf = a2.color_shelf;
+        for _ in 0..3 {
+            assert!(a2.get_image(23, &wide, 3000, 600).is_none());
+        }
+        assert_eq!(a2.color_shelf, shelf);
+        assert!(!a2.image_cache.contains_key(&23));
+        a2.begin_frame();
+        let retry = a2.get_image(23, &wide, 3000, 600).expect("retry next frame");
+        assert_eq!((retry.width, retry.height), (3000.0, 600.0));
 
         // an image over the 2048 ceiling packs downscaled but draws at its
         // original size (it used to silently never render)
