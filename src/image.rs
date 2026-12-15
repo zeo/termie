@@ -395,8 +395,15 @@ pub(crate) fn decode_png(data: &[u8]) -> Option<Image> {
     if sz == 0 || sz > MAX_IMAGE_BYTES || rgba_bytes > MAX_IMAGE_BYTES {
         return None;
     }
-    let mut buf = vec![0u8; sz];
-    let info = reader.next_frame(&mut buf).ok()?;
+    // Give RGB frames space to widen in place. Grayscale conversion is
+    // faster into a separate buffer and needs less scratch to begin with.
+    let len = if reader.output_color_type().0 == png::ColorType::Rgb {
+        rgba_bytes.max(sz)
+    } else {
+        sz
+    };
+    let mut buf = vec![0u8; len];
+    let info = reader.next_frame(&mut buf[..sz]).ok()?;
     let (w, h) = (info.width, info.height);
     let px = (w as usize).checked_mul(h as usize)?;
     let n4 = px.checked_mul(4)?;
@@ -409,24 +416,35 @@ pub(crate) fn decode_png(data: &[u8]) -> Option<Image> {
             rgba_prefix(buf, n4)?
         }
         png::ColorType::Rgb => {
-            let mut v = Vec::with_capacity(n4);
-            for c in src.as_chunks::<3>().0 {
-                v.extend_from_slice(c);
-                v.push(255);
+            if src.len() != px * 3 || buf.len() < n4 {
+                return None;
             }
-            v
+            // Read each triple before writing the quadruple, back to
+            // front so no expanded pixel overwrites unread input.
+            for i in (0..px).rev() {
+                let j = i * 3;
+                let pixel = [buf[j], buf[j + 1], buf[j + 2], 255];
+                buf[i * 4..i * 4 + 4].copy_from_slice(&pixel);
+            }
+            rgba_prefix(buf, n4)?
         }
         png::ColorType::GrayscaleAlpha => {
-            let mut v = Vec::with_capacity(n4);
-            for c in src.as_chunks::<2>().0 {
-                v.extend_from_slice(&[c[0], c[0], c[0], c[1]]);
+            if src.len() != px * 2 {
+                return None;
+            }
+            let mut v = vec![0; n4];
+            for (dst, &[g, a]) in v.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<2>().0) {
+                *dst = [g, g, g, a];
             }
             v
         }
         png::ColorType::Grayscale => {
-            let mut v = Vec::with_capacity(n4);
-            for &g in src {
-                v.extend_from_slice(&[g, g, g, 255]);
+            if src.len() != px {
+                return None;
+            }
+            let mut v = vec![0; n4];
+            for (dst, &g) in v.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+                *dst = [g, g, g, 255];
             }
             v
         }
@@ -495,6 +513,43 @@ mod tests {
         let img = s.get(id).unwrap();
         assert_eq!((img.width, img.height), (2, 1));
         assert_eq!(img.rgba, vec![255, 0, 0, 255, 0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn rgb_png_widens_overlapping_pixels_across_rows() {
+        let mut bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut bytes, 3, 2);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&(0..18).collect::<Vec<_>>()).unwrap();
+        }
+        let img = decode_png(&bytes).unwrap();
+        assert_eq!((img.width, img.height), (3, 2));
+        assert_eq!(img.rgba, [
+            0, 1, 2, 255, 3, 4, 5, 255, 6, 7, 8, 255,
+            9, 10, 11, 255, 12, 13, 14, 255, 15, 16, 17, 255,
+        ]);
+        assert_eq!(img.rgba.capacity(), 24);
+    }
+
+    #[test]
+    fn grayscale_png_preserves_alpha_when_present() {
+        for (color, data, alpha) in [
+            (png::ColorType::Grayscale, &[31, 99][..], [255, 255]),
+            (png::ColorType::GrayscaleAlpha, &[31, 0, 99, 127][..], [0, 127]),
+        ] {
+            let mut bytes = Vec::new();
+            {
+                let mut enc = png::Encoder::new(&mut bytes, 2, 1);
+                enc.set_color(color);
+                enc.set_depth(png::BitDepth::Eight);
+                enc.write_header().unwrap().write_image_data(data).unwrap();
+            }
+            let img = decode_png(&bytes).unwrap();
+            assert_eq!(img.rgba, [31, 31, 31, alpha[0], 99, 99, 99, alpha[1]]);
+        }
     }
 
     #[test]
