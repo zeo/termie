@@ -1370,15 +1370,19 @@ impl Grid {
         }
 
         if self.is_alt {
+            // Drop disappearing rows first. A one-column drag should not
+            // double every remaining row, but leave room for nearby steps.
+            self.lines.truncate(rows);
+            let target = cols.checked_next_multiple_of(16).unwrap_or(cols);
             for line in &mut self.lines {
+                if line.capacity() < cols && line.capacity() > target / 2 {
+                    let extra = target - line.len();
+                    line.reserve_exact(extra);
+                }
                 line.resize(cols, Cell::default());
             }
-            if rows < self.lines.len() {
-                self.lines.truncate(rows);
-            } else {
-                while self.lines.len() < rows {
-                    self.lines.push(blank_line(cols));
-                }
+            while self.lines.len() < rows {
+                self.lines.push(blank_line(cols));
             }
             self.rows = rows;
             self.cols = cols;
@@ -2781,6 +2785,24 @@ mod tests {
         g.delete_lines(1);
         assert_eq!(g.lines[1], blank_line(8));
         assert_eq!(g.lines[1].capacity(), 8);
+    }
+
+    #[test]
+    fn alternate_resize_grows_only_live_rows_and_leaves_drag_room() {
+        let mut g = Grid::new(4, 160);
+        g.is_alt = true;
+        g.lines[0][159].c = 'a';
+        g.lines[1][159].c = 'b';
+        g.scroll_up(1);
+        g.resize(3, 161);
+        assert!(g.lines.iter().all(|l| l.capacity() == 176));
+        let first = g.lines[0].as_ptr();
+        g.resize(3, 176);
+        assert_eq!(g.lines[0].as_ptr(), first);
+        assert_eq!(g.lines[0][159].c, 'b');
+        assert!(g.lines[0][160..].iter().all(|c| *c == Cell::default()));
+        assert_eq!(g.scrollback[0].len(), 160);
+        assert_eq!(g.scrollback[0][159].c, 'a');
     }
 
     #[test]
