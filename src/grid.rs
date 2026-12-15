@@ -454,6 +454,41 @@ pub struct Grid {
     virtual_placements: crate::fxhash::FxHashMap<u32, (u16, u16)>,
 }
 
+/// Stream row slices into their final positions. A long soft-wrapped
+/// line never needs its own contiguous copy, even while resizing.
+fn rewrap_rows(
+    rows: impl Iterator<Item = Line>,
+    mut skip: usize,
+    len: usize,
+    width: usize,
+    out: &mut Vec<Line>,
+) {
+    let mut left = len - skip;
+    let mut cells = Vec::new();
+    for row in rows {
+        let start = skip.min(row.len());
+        skip -= start;
+        let mut src = &row[start..];
+        while left > 0 && !src.is_empty() {
+            if cells.is_empty() {
+                cells.reserve_exact(width);
+            }
+            let n = left.min(src.len()).min(width - cells.len());
+            cells.extend_from_slice(&src[..n]);
+            left -= n;
+            src = &src[n..];
+            if cells.len() == width {
+                out.push(Line { cells: std::mem::take(&mut cells), wrapped: left > 0 });
+            }
+        }
+    }
+    debug_assert_eq!(left, 0);
+    if !cells.is_empty() || len == 0 {
+        cells.resize(width, Cell::default());
+        out.push(Line { cells, wrapped: false });
+    }
+}
+
 fn blank_line(cols: usize) -> Line {
     Line {
         cells: vec![Cell::default(); cols],
@@ -1435,8 +1470,8 @@ impl Grid {
         let cur_abs = self.scrollback.len() + self.cursor.row;
         let cur_col = self.cursor.col;
         let prompt_base = self.prompt_base();
-        let mut physical: Vec<Line> = Vec::with_capacity(self.scrollback.len() + self.lines.len());
-        physical.extend(self.scrollback.drain(..));
+        let mut physical: Vec<Line> = std::mem::take(&mut self.scrollback).into();
+        physical.reserve_exact(self.lines.len());
         physical.append(&mut self.lines);
         // translate each retained prompt's start, input and output points into
         // rows of the old physical grid; reflow turns each into a logical-line
@@ -1474,7 +1509,7 @@ impl Grid {
             .unwrap_or(0);
         physical.truncate(last_content.max(cur_abs) + 1);
 
-        // join physical lines into logical lines across soft-wraps; record the
+        // measure logical lines in place across soft-wraps; record the
         // cursor's logical line index + character offset within it
         let mut logical = Vec::with_capacity(physical.len());
         let mut total_rows = 0usize;
@@ -1487,36 +1522,30 @@ impl Grid {
         let mut i = 0;
         while i < physical.len() {
             let li = logical.len();
-            let mut cells: Vec<Cell> = Vec::new();
+            let first = i;
+            let mut len = 0usize;
             loop {
                 while let Some(&(row, col, idx, kind)) = prompt_rows.get(next_prompt) {
                     if row != i {
                         break;
                     }
-                    prompt_offsets.push((li, cells.len() + col, idx, kind));
+                    prompt_offsets.push((li, len + col, idx, kind));
                     next_prompt += 1;
                 }
                 while let Some(&(row, pl)) = placement_rows.get(next_pl) {
                     if row != i {
                         break;
                     }
-                    placement_offsets.push((li, cells.len() + pl.col, pl));
+                    placement_offsets.push((li, len + pl.col, pl));
                     next_pl += 1;
                 }
                 if i == cur_abs && !found {
                     cur_logical = li;
-                    cur_offset = cells.len() + cur_col;
+                    cur_offset = len + cur_col;
                     found = true;
                 }
                 let wrapped = physical[i].wrapped;
-                // Transfer the first row's buffer instead of copying every old
-                // cell. Only a soft wrap needs to append a continuation.
-                let row = std::mem::take(&mut physical[i].cells);
-                if cells.is_empty() {
-                    cells = row;
-                } else {
-                    cells.extend_from_slice(&row);
-                }
+                len += physical[i].len();
                 i += 1;
                 if !wrapped || i >= physical.len() {
                     break;
@@ -1524,17 +1553,27 @@ impl Grid {
             }
             // trim trailing blanks, but never past the cursor on its own line
             let keep = if found && cur_logical == li { cur_offset } else { 0 };
-            while cells.len() > keep && cells.last() == Some(&Cell::default()) {
-                cells.pop();
+            // Once it fits in one row, any remaining default cells would
+            // just be put back at the same positions. Preserve the genuine
+            // trimmed length for a fallback cursor outside the old grid.
+            let keep = if found || i < physical.len() { keep.max(new_cols) } else { keep };
+            if len > keep {
+                'trim: for line in physical[first..i].iter().rev() {
+                    for cell in line.iter().rev() {
+                        if len == keep || *cell != Cell::default() {
+                            break 'trim;
+                        }
+                        len -= 1;
+                    }
+                }
             }
-            let segments = cells.len().div_ceil(new_cols).max(1);
+            let segments = len.div_ceil(new_cols).max(1);
             total_rows += segments;
-            logical.push((cells, segments));
+            logical.push((i - first, len, segments));
         }
-        drop(physical);
         if !found {
             cur_logical = logical.len().saturating_sub(1);
-            cur_offset = logical.get(cur_logical).map_or(0, |(cells, _)| cells.len());
+            cur_offset = logical.get(cur_logical).map_or(0, |&(_, len, _)| len);
         }
 
         // A narrow split can generate many more rows than fit in history.
@@ -1548,16 +1587,27 @@ impl Grid {
         let mut new_placements: Vec<Placement> = Vec::with_capacity(placement_offsets.len());
         let mut next_prompt = 0usize;
         let mut next_pl = 0usize;
-        for (li, (cells, segments)) in logical.into_iter().enumerate() {
+        let mut source = physical.into_iter();
+        for (li, (count, len, segments)) in logical.into_iter().enumerate() {
             let start = next_row;
             next_row += segments;
-            for segment in evicted.saturating_sub(start)..segments {
-                let j = segment * new_cols;
-                let end = (j + new_cols).min(cells.len());
-                let mut seg = Vec::with_capacity(new_cols);
-                seg.extend_from_slice(&cells[j..end]);
-                seg.resize(new_cols, Cell::default());
-                np.push(Line { cells: seg, wrapped: end < cells.len() });
+            if count == 1 && segments == 1 && start >= evicted {
+                // Keep the old buffer for an unbroken row. Request the
+                // actual width, not geometric growth for every line.
+                let mut row = source.next().unwrap().cells;
+                row.truncate(len);
+                row.reserve_exact(new_cols - row.len());
+                row.resize(new_cols, Cell::default());
+                row.shrink_to_fit();
+                np.push(Line { cells: row, wrapped: false });
+            } else {
+                let rows = source.by_ref().take(count);
+                if next_row <= evicted {
+                    rows.for_each(drop);
+                } else {
+                    let skip = evicted.saturating_sub(start) * new_cols;
+                    rewrap_rows(rows, skip, len, new_cols, &mut np);
+                }
             }
             while let Some(&(prompt_li, offset, idx, kind)) = prompt_offsets.get(next_prompt) {
                 if prompt_li != li {
@@ -1642,6 +1692,15 @@ impl Grid {
     }
 
     fn push_scrollback(&mut self, line: Line) -> Option<Line> {
+        // A full history only ever needs one extra slot before eviction.
+        // Bound its final growth without preallocating on a fresh pane.
+        let cap = self.scrollback.capacity();
+        if self.scrollback.len() == cap {
+            let needed = self.scrollback_limit.saturating_add(1);
+            if cap > needed / 2 && cap < needed {
+                self.scrollback.reserve_exact(needed - cap);
+            }
+        }
         self.scrollback.push_back(line);
         let mut evicted = None;
         while self.scrollback.len() > self.scrollback_limit {
@@ -3612,6 +3671,19 @@ mod tests {
     }
 
     #[test]
+    fn history_growth_stops_at_the_eviction_slot() {
+        let mut g = Grid::new(2, 4);
+        g.set_scrollback_limit(12);
+        assert_eq!(g.scrollback.capacity(), 0);
+        for _ in 0..100 {
+            g.linefeed();
+        }
+        assert_eq!(g.scrollback.len(), 12);
+        assert_eq!(g.scrollback.capacity(), 13);
+        assert_eq!(g.abs_base(), 87);
+    }
+
+    #[test]
     fn lowering_history_limit_keeps_space_for_live_marks_and_the_next_eviction() {
         let mut g = Grid::new(4, 8);
         for _ in 0..6300 {
@@ -4108,6 +4180,45 @@ mod tests {
         g.resize(2, 10);
         assert_eq!(g.view_offset, 0);
         assert_eq!(row_text(&g, 0), "yz01234567");
+    }
+
+    #[test]
+    fn reflow_trims_default_padding_across_several_continuation_rows() {
+        let mut g = Grid::new(4, 5);
+        g.lines[0][0].c = 'a';
+        g.lines[0].wrapped = true;
+        g.lines[1].wrapped = true;
+        g.goto(3, 0);
+        g.put_char('b');
+        g.resize(4, 3);
+        assert!(g.scrollback.is_empty());
+        assert_eq!(row_text(&g, 0), "a");
+        assert_eq!(row_text(&g, 1), "b");
+        assert!(!g.lines[0].wrapped);
+        assert_eq!((g.cursor.row, g.cursor.col), (1, 1));
+    }
+
+    #[test]
+    fn reflow_keeps_styled_spaces_on_both_sides_of_the_new_edge() {
+        let mut g = Grid::new(4, 8);
+        g.lines[0][0].c = 'a';
+        g.lines[0][4].bg = Color::Indexed(2);
+        g.lines[1][0].c = 'b';
+        g.lines[1][3].attrs.set_inverse(true);
+        g.goto(1, 3);
+
+        g.resize(4, 4);
+        assert!(g.lines[0].wrapped);
+        assert_eq!(g.lines[1][0].bg, Color::Indexed(2));
+        assert_eq!(row_text(&g, 2), "b");
+        assert!(g.lines[2][3].attrs.inverse());
+        assert_eq!((g.cursor.row, g.cursor.col), (2, 3));
+
+        g.resize(4, 9);
+        assert_eq!(g.lines[0][4].bg, Color::Indexed(2));
+        assert!(g.lines[1][3].attrs.inverse());
+        assert_eq!((g.cursor.row, g.cursor.col), (1, 3));
+        assert!(g.lines.iter().all(|l| !l.wrapped && l.len() == 9 && l.capacity() == 9));
     }
 
     #[test]
