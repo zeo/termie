@@ -223,9 +223,12 @@ impl SixelDecoder {
                     break;
                 }
                 let row = py * self.alloc_w;
-                for xi in x0..x1 {
-                    let o = (row + xi) * 4;
-                    self.canvas[o..o + 4].copy_from_slice(&px);
+                let start = (row + x0) * 4;
+                if x0 + 1 == x1 {
+                    self.canvas[start..start + 4].copy_from_slice(&px);
+                } else {
+                    let run = &mut self.canvas[start..(row + x1) * 4];
+                    run.as_chunks_mut::<4>().0.fill(px);
                 }
             }
             self.max_y = self.max_y.max(y1);
