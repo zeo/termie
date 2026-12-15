@@ -467,6 +467,49 @@ fn mem_benches(filter: &Option<String>) {
             drop(term);
         }
     }
+    // the glyph atlas of a fresh window: ascii prewarm plus one drawn screen
+    // of plain, bold/italic and combining text
+    let label = "mem_atlas_first_screen";
+    if filter.as_ref().is_none_or(|f| label.contains(f.as_str())) {
+        let before = live_bytes();
+        let mut atlas = GlyphAtlas::new(16.0, 13.0, 2.0, None, 1.32);
+        atlas.prewarm_ascii();
+        let mut term = Terminal::new(40, 120);
+        let mut p = vte::Parser::new();
+        p.advance(&mut term, &code[..code.len().min(6000)]);
+        p.advance(&mut term, b"\x1b[1mbold \x1b[3mitalic\x1b[0m e\xcc\x81\xcc\xa3 a\xcc\x88 \xe2\x94\x80\xe2\x94\x82 \xc3\xa9\xc3\xa8\r\n");
+        black_box(crate::render::Renderer::bench_draw_grid(&mut atlas, &term, 1));
+        drop(term);
+        let mirror = atlas.data.capacity() + atlas.color_data.capacity();
+        println!(
+            "{label:<42} {:>12} {:>14}",
+            format!("mirror {}", mirror / 1024),
+            (live_bytes() - before) / 1024
+        );
+    }
+    // a prompt theme and tools that use many distinct glyphs: Greek,
+    // Cyrillic, box drawing and Nerd Font icons from the bundled font
+    let label = "mem_atlas_many_glyphs";
+    if filter.as_ref().is_none_or(|f| label.contains(f.as_str())) {
+        let before = live_bytes();
+        let mut atlas = GlyphAtlas::new(16.0, 13.0, 2.0, None, 1.32);
+        atlas.prewarm_ascii();
+        let mut text = String::new();
+        let ranges = [0x391u32..0x3ca, 0x410..0x450, 0x2500..0x2580, 0xe0a0..0xe0d5, 0xf000..0xf2e0];
+        for c in ranges.into_iter().flatten().filter_map(char::from_u32) {
+            text.push(c);
+        }
+        let mut term = Terminal::new(40, 120);
+        vte::Parser::new().advance(&mut term, text.as_bytes());
+        black_box(crate::render::Renderer::bench_draw_grid(&mut atlas, &term, 1));
+        drop(term);
+        let mirror = atlas.data.capacity() + atlas.color_data.capacity();
+        println!(
+            "{label:<42} {:>12} {:>14}",
+            format!("mirror {}", mirror / 1024),
+            (live_bytes() - before) / 1024
+        );
+    }
     // session restore: the saved text of a full pane replayed into a new one
     let label = "mem_session_restore_120c";
     if filter.as_ref().is_none_or(|f| label.contains(f.as_str())) {

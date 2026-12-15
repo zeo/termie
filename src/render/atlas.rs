@@ -835,8 +835,9 @@ impl GlyphAtlas {
             return None;
         }
         let cache_key = glyph.physical((0.0, 0.0), 1.0).cache_key;
-        let image = self.swash.get_image(&mut self.font_system, cache_key);
-        let image = image.as_ref()?;
+        // The atlas caches the packed result, so swash's own image cache
+        // would only hold a second copy of every glyph for the process life.
+        let image = self.swash.get_image_uncached(&mut self.font_system, cache_key)?;
         let w = image.placement.width;
         let h = image.placement.height;
         if w == 0 || h == 0 {
@@ -845,7 +846,7 @@ impl GlyphAtlas {
         let is_color = matches!(image.content, SwashContent::Color);
         // color glyphs keep their RGBA; everything else collapses to coverage
         let pixels = if is_color {
-            image.data.clone()
+            image.data
         } else {
             to_alpha(&image.data, w as usize, h as usize, image.content)
         };
@@ -971,8 +972,7 @@ impl GlyphAtlas {
         let mut any = false;
         for (pen_x, ck) in keys {
             let extracted = {
-                let img = self.swash.get_image(&mut self.font_system, ck);
-                let Some(img) = img.as_ref() else {
+                let Some(img) = self.swash.get_image_uncached(&mut self.font_system, ck) else {
                     continue;
                 };
                 if matches!(img.content, SwashContent::Color) {
@@ -1079,18 +1079,23 @@ impl GlyphAtlas {
         // an emoji ZWJ sequence the font ligates arrives as one color glyph:
         // pack its RGBA like the per-char color path, so 👨‍👩‍👧 draws as a
         // single family glyph instead of falling back to the base char
+        // a lone monochrome glyph is raster once and composited below
+        let mut single = None;
         if keys.len() == 1 {
             let (w, h, left, top, pixels) = {
-                let img = self.swash.get_image(&mut self.font_system, keys[0].1);
-                match img.as_ref() {
+                let img = self.swash.get_image_uncached(&mut self.font_system, keys[0].1);
+                match img {
                     Some(i) if matches!(i.content, SwashContent::Color) => (
                         i.placement.width,
                         i.placement.height,
                         i.placement.left,
                         i.placement.top,
-                        i.data.clone(),
+                        i.data,
                     ),
-                    _ => (0, 0, 0, 0, Vec::new()),
+                    img => {
+                        single = Some(img);
+                        (0, 0, 0, 0, Vec::new())
+                    }
                 }
             };
             if w > 0 && h > 0 {
@@ -1122,8 +1127,11 @@ impl GlyphAtlas {
         let mut any = false;
         for (pen_x, ck) in keys {
             let extracted = {
-                let img = self.swash.get_image(&mut self.font_system, ck);
-                let Some(img) = img.as_ref() else {
+                let img = match single.take() {
+                    Some(img) => img,
+                    None => self.swash.get_image_uncached(&mut self.font_system, ck),
+                };
+                let Some(img) = img else {
                     continue;
                 };
                 if matches!(img.content, SwashContent::Color) {
