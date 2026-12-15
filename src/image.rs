@@ -244,12 +244,25 @@ impl ImageStore {
         if height != 0 {
             p.height = height;
         }
-        p.data.extend_from_slice(chunk);
-        if p.data.len() > MAX_IMAGE_BYTES {
+        // Reject before growing a full reassembly buffer for the excess chunk.
+        if chunk.len() > MAX_IMAGE_BYTES - p.data.len() {
             self.pending.remove(&id);
             self.current = None;
             return None;
         }
+        // Cap the last geometric growth at the declared RGBA byte count.
+        // Never preallocate based on a header alone: only narrow a growth
+        // that would otherwise reserve at least as much memory.
+        let next = p.data.len() + chunk.len();
+        let cap = p.data.capacity();
+        if p.format == 32 && next > cap {
+            let bytes = (p.width as usize).saturating_mul(p.height as usize).saturating_mul(4);
+            // Even repeated dimension changes must keep amortized growth.
+            if (next..=MAX_IMAGE_BYTES).contains(&bytes) && (cap + cap / 4..cap * 2).contains(&bytes) {
+                p.data.reserve_exact(bytes - p.data.len());
+            }
+        }
+        p.data.extend_from_slice(chunk);
         if more {
             // remember the transfer so its id-less next chunk continues it
             self.current = Some(id);
@@ -259,7 +272,7 @@ impl ImageStore {
             self.current = None;
         }
         let p = self.pending.remove(&id)?;
-        let img = decode(p.format, p.width, p.height, &p.data)?;
+        let img = decode(p.format, p.width, p.height, p.data)?;
         let disp = p.display;
         self.store(id, img);
         Some((id, disp))
@@ -322,12 +335,23 @@ impl ImageStore {
     }
 }
 
+/// The reassembly buffer and an RGBA PNG frame are already in display
+/// order. Keep the allocation, but never pin spare capacity or extra bytes
+/// outside the store's decoded-size accounting.
+fn rgba_prefix(mut bytes: Vec<u8>, len: usize) -> Option<Vec<u8>> {
+    if bytes.len() < len {
+        return None;
+    }
+    bytes.truncate(len);
+    Some(bytes.into_boxed_slice().into_vec())
+}
+
 /// decode a transmitted image into RGBA8; None on an unsupported format or short
 /// data. PNG (f=100) self-describes its size, so it's handled before the w/h
 /// guard the raw formats need
-fn decode(format: u32, w: u32, h: u32, data: &[u8]) -> Option<Image> {
+fn decode(format: u32, w: u32, h: u32, data: Vec<u8>) -> Option<Image> {
     if format == 100 {
-        return decode_png(data);
+        return decode_png(&data);
     }
     if w == 0 || h == 0 {
         return None;
@@ -338,12 +362,7 @@ fn decode(format: u32, w: u32, h: u32, data: &[u8]) -> Option<Image> {
         return None;
     }
     let rgba = match format {
-        32 => {
-            if data.len() < n4 {
-                return None;
-            }
-            data[..n4].to_vec()
-        }
+        32 => rgba_prefix(data, n4)?,
         24 => {
             let n = px.checked_mul(3)?;
             if data.len() < n {
@@ -387,7 +406,7 @@ pub(crate) fn decode_png(data: &[u8]) -> Option<Image> {
             if src.len() < n4 {
                 return None;
             }
-            src[..n4].to_vec()
+            rgba_prefix(buf, n4)?
         }
         png::ColorType::Rgb => {
             let mut v = Vec::with_capacity(n4);
@@ -455,8 +474,8 @@ mod tests {
 
     #[test]
     fn raw_images_cannot_expand_past_the_decoded_budget() {
-        assert!(decode(24, 4097, 4096, &[]).is_none());
-        assert!(decode(32, 4097, 4096, &[]).is_none());
+        assert!(decode(24, 4097, 4096, Vec::new()).is_none());
+        assert!(decode(32, 4097, 4096, Vec::new()).is_none());
     }
 
     #[test]
@@ -491,6 +510,38 @@ mod tests {
             writer.write_image_data(&vec![0; w.div_ceil(8) as usize * h as usize]).unwrap();
         }
         assert!(decode_png(&bytes).is_none());
+    }
+
+    #[test]
+    fn raw_rgba_reuses_exact_storage_but_drops_unaccounted_padding() {
+        let data = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        let ptr = data.as_ptr();
+        let image = decode(32, 2, 1, data).unwrap();
+        assert_eq!(image.rgba.as_ptr(), ptr);
+        assert!(decode(32, 2, 1, vec![0; 7]).is_none());
+
+        let mut store = ImageStore::default();
+        store.transmit(1, 32, 1, 1, true, None, &[1, 2, 3, 4]);
+        store.transmit(0, 0, 0, 0, false, None, &[9; 4096]).unwrap();
+        let pixels = &store.get(1).unwrap().rgba;
+        assert_eq!(pixels, &[1, 2, 3, 4]);
+        assert_eq!(pixels.capacity(), store.total_bytes());
+    }
+
+    #[test]
+    fn chunk_growth_waits_for_data_and_stops_at_rgba_size() {
+        let mut store = ImageStore::default();
+        store.transmit(1, 32, 4096, 4096, true, None, &[5; 64]);
+        assert!(store.pending[&1].data.capacity() < 1024);
+        // A later header narrows the next growth from 128 to 96 bytes.
+        store.transmit(1, 32, 6, 4, true, None, &[6; 24]);
+        let buf = &store.pending[&1].data;
+        assert_eq!(buf.capacity(), 96);
+        let ptr = buf.as_ptr();
+        store.transmit(0, 0, 0, 0, false, None, &[7; 8]).unwrap();
+        let pixels = &store.get(1).unwrap().rgba;
+        assert_eq!(pixels.as_ptr(), ptr);
+        assert_eq!(&pixels[88..], &[7; 8]);
     }
 
     #[test]
