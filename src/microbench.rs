@@ -31,6 +31,16 @@ pub fn maybe_run() -> bool {
     println!("{:<42} {:>12} {:>14}", "bench", "ns/op", "throughput");
     println!("{}", "-".repeat(70));
 
+    // one fixed pass per workload and no timing, for instruction counts
+    // under `valgrind --tool=cachegrind` on a busy machine
+    if filter.as_deref().is_some_and(|f| f.starts_with("count")) {
+        count_workloads(&filter);
+        return true;
+    }
+    if filter.as_deref().is_some_and(|f| f.starts_with("mem")) {
+        mem_benches(&filter);
+        return true;
+    }
     edit_benches(&filter);
     prompt_benches(&filter);
     if filter.as_deref().is_some_and(|f| f.starts_with("prompt") || f.starts_with("edit")) {
@@ -361,4 +371,139 @@ fn image_benches(filter: &Option<String>) {
         id = id.wrapping_add(1).max(1);
         black_box(store.transmit(id, 24, w, h, false, None, black_box(&data)));
     });
+}
+
+// ---- heap accounting ------------------------------------------------------------
+
+/// counts live heap bytes so `--microbench mem` can report what a pane's
+/// history really costs. only the microbench build installs it
+struct CountingAlloc;
+
+static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        LIVE.fetch_add(layout.size(), std::sync::atomic::Ordering::Relaxed);
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        LIVE.fetch_sub(layout.size(), std::sync::atomic::Ordering::Relaxed);
+        unsafe { std::alloc::System.dealloc(ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new: usize) -> *mut u8 {
+        LIVE.fetch_add(new, std::sync::atomic::Ordering::Relaxed);
+        LIVE.fetch_sub(layout.size(), std::sync::atomic::Ordering::Relaxed);
+        unsafe { std::alloc::System.realloc(ptr, layout, new) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
+
+fn live_bytes() -> usize {
+    LIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// text as a pty would deliver it: LF becomes CRLF
+fn as_pty(text: &str) -> Vec<u8> {
+    let mut v = Vec::with_capacity(text.len() + text.len() / 32);
+    for b in text.bytes() {
+        if b == b'\n' {
+            v.push(b'\r');
+        }
+        v.push(b);
+    }
+    v
+}
+
+/// a colored compiler log: short status lines, long wrapped warnings, blanks
+fn build_log(lines: usize) -> Vec<u8> {
+    let mut v = Vec::new();
+    for i in 0..lines {
+        match i % 7 {
+            0 => v.extend_from_slice(format!("\x1b[1m\x1b[92m   Compiling\x1b[0m crate-{i} v0.{}.{}\r\n", i % 13, i % 5).as_bytes()),
+            1 => v.extend_from_slice(b"\x1b[1m\x1b[33mwarning\x1b[0m\x1b[1m: unused variable: `x`\x1b[0m\r\n"),
+            2 => v.extend_from_slice(format!("   \x1b[1m\x1b[94m-->\x1b[0m src/module_{i}.rs:{}:{}\r\n", i % 900, i % 80).as_bytes()),
+            3 => v.extend_from_slice(b"\x1b[1m\x1b[94m    |\x1b[0m\r\n"),
+            4 => v.extend_from_slice(format!("\x1b[1m\x1b[94m{:>4}|\x1b[0m     let x = compute_the_value_for_this_item(input, &config, item_index_{i});\r\n", i % 900).as_bytes()),
+            5 => v.extend_from_slice(b"\r\n"),
+            _ => v.extend_from_slice(b"note: `#[warn(unused_variables)]` on by default; to avoid this warning, prefix the variable with an underscore if it is intentionally unused in this function body\r\n"),
+        }
+    }
+    v
+}
+
+fn mem_benches(filter: &Option<String>) {
+    let code = as_pty(include_str!("grid.rs"));
+    let prose = as_pty(include_str!("../CHANGELOG.md"));
+    let log = build_log(12_000);
+    let workloads: [(&str, &[u8]); 3] = [("cat_source", &code), ("cat_changelog", &prose), ("build_log", &log)];
+    println!("{:<42} {:>12} {:>14}", "mem bench (40 rows, default history)", "lines", "heap KiB");
+    for cols in [120usize, 200] {
+        for (name, data) in workloads {
+            let label = format!("mem_{name}_{cols}c");
+            if filter.as_ref().is_some_and(|f| !label.contains(f.as_str())) {
+                continue;
+            }
+            let before = live_bytes();
+            let mut term = Terminal::new(40, cols);
+            let mut parser = vte::Parser::new();
+            // repeat until history is full, like a long-lived pane
+            while term.grid.scrollback.len() < term.grid.scrollback_limit {
+                parser.advance(&mut term, data);
+            }
+            let heap = live_bytes() - before;
+            println!("{label:<42} {:>12} {:>14}", term.grid.total_lines(), heap / 1024);
+            // a width change rebuilds every row
+            let before_resize = live_bytes();
+            term.resize(40, cols - 7);
+            let after = live_bytes();
+            println!(
+                "{:<42} {:>12} {:>14}",
+                format!("{label}_after_reflow"),
+                term.grid.total_lines(),
+                (heap + after - before_resize) / 1024
+            );
+            drop(term);
+        }
+    }
+    // session restore: the saved text of a full pane replayed into a new one
+    let label = "mem_session_restore_120c";
+    if filter.as_ref().is_none_or(|f| label.contains(f.as_str())) {
+        let mut src = Terminal::new(40, 120);
+        let mut parser = vte::Parser::new();
+        while src.grid.scrollback.len() < src.grid.scrollback_limit {
+            parser.advance(&mut src, &log);
+            parser.advance(&mut src, &code);
+        }
+        let saved = src.grid.to_vt(5000);
+        drop(src);
+        let before = live_bytes();
+        let mut term = Terminal::new(40, 120);
+        vte::Parser::new().advance(&mut term, saved.as_bytes());
+        println!("{label:<42} {:>12} {:>14}", term.grid.total_lines(), (live_bytes() - before) / 1024);
+    }
+}
+
+fn count_workloads(filter: &Option<String>) {
+    let f = filter.as_deref().unwrap_or("");
+    if "count_scroll_plain".contains(f) || f == "count" {
+        // a long-lived pane: fill and keep evicting a full history
+        let data = plain_chunk(50 * 200 * 2);
+        let mut term = Terminal::new(50, 200);
+        let mut p = vte::Parser::new();
+        for _ in 0..400 {
+            p.advance(&mut term, black_box(&data));
+        }
+        println!("count_scroll_plain {}", term.grid.total_lines());
+    }
+    if "count_scroll_csi".contains(f) || f == "count" {
+        let data = csi_chunk(50 * 200 * 2);
+        let mut term = Terminal::new(50, 200);
+        let mut p = vte::Parser::new();
+        for _ in 0..400 {
+            p.advance(&mut term, black_box(&data));
+        }
+        println!("count_scroll_csi {}", term.grid.total_lines());
+    }
 }

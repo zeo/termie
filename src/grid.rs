@@ -177,6 +177,19 @@ pub struct Cell {
 const _: () = assert!(std::mem::size_of::<Cell>() == 24);
 
 impl Cell {
+    /// `*self == Cell::default()` without the derived per-field branches;
+    /// history trimming runs this over the padding of every scrolled row
+    #[inline]
+    fn is_default(&self) -> bool {
+        (self.c == ' ')
+            & (self.cluster == 0)
+            & (self.link == 0)
+            & matches!(self.fg, Color::Default)
+            & matches!(self.bg, Color::DefaultBg)
+            & (self.attrs.flags == 0)
+            & matches!(self.attrs.ul, Color::Default)
+    }
+
     fn has_text(&self) -> bool {
         self.cluster != 0 || !matches!(self.c, ' ' | '\0')
     }
@@ -278,6 +291,27 @@ impl Line {
 
     fn last_text_col(&self) -> Option<usize> {
         self.iter().rposition(Cell::has_text)
+    }
+
+    /// cells before the trailing run of default cells
+    fn used_len(&self) -> usize {
+        self.iter().rposition(|c| !c.is_default()).map_or(0, |i| i + 1)
+    }
+
+    /// Drop a hard row's trailing default cells and their capacity. History
+    /// readers treat a short row as padded with defaults, and most output
+    /// lines end well before the margin, so this keeps a full scrollback
+    /// to a fraction of rows x cols cells. Soft-wrapped rows keep every
+    /// cell: their padding joins the next row's text.
+    fn compact_history(&mut self) {
+        if self.wrapped {
+            return;
+        }
+        let used = self.used_len();
+        if used < self.cells.len() || self.cells.capacity() > used {
+            self.cells.truncate(used);
+            self.cells.shrink_to_fit();
+        }
     }
 }
 
@@ -825,10 +859,8 @@ impl Grid {
             return (col, col);
         }
         let line = self.line_at(row);
-        let n = line.len();
-        if n == 0 {
-            return (0, 0);
-        }
+        // a compacted history row still spans the screen in padding
+        let n = line.len().max(self.cols);
         let col = col.min(n - 1);
         // word-class includes punctuation that usually reads as part of a path,
         // url, flag, or identifier in terminal output
@@ -1406,7 +1438,8 @@ impl Grid {
                 self.lines.truncate(rows.max(self.cursor.row.saturating_add(1)));
                 let excess = self.lines.len().saturating_sub(rows);
                 if excess == 1 {
-                    let line = self.lines.remove(0);
+                    let mut line = self.lines.remove(0);
+                    line.compact_history();
                     drop(self.push_scrollback(line));
                 } else if excess > 1 {
                     // Make room before appending to avoid growing a full
@@ -1415,7 +1448,10 @@ impl Grid {
                     let evict = self.scrollback.len().saturating_sub(keep);
                     self.scrollback.drain(..evict);
                     let skip = excess.saturating_sub(self.scrollback_limit);
-                    self.scrollback.extend(self.lines.drain(..excess).skip(skip));
+                    self.scrollback.extend(self.lines.drain(..excess).skip(skip).map(|mut line| {
+                        line.compact_history();
+                        line
+                    }));
                     self.advance_scrollback(excess);
                 }
                 self.cursor.row -= excess;
@@ -1423,14 +1459,21 @@ impl Grid {
                 let needed = rows - self.rows;
                 let pull = needed.min(self.scrollback.len());
                 // Single-line drag steps need no additional rotation.
+                // History rows may be compacted; the screen needs full rows.
+                let widen = |mut line: Line| {
+                    if line.len() < cols {
+                        line.resize(cols, Cell::default());
+                    }
+                    line
+                };
                 if pull == 1 {
                     let line = self.scrollback.pop_back().unwrap();
-                    self.lines.insert(0, line);
+                    self.lines.insert(0, widen(line));
                 } else if pull > 1 {
                     // Append the history suffix in order, then shift the live
                     // rows once. Each line keeps its absolute id.
                     let start = self.scrollback.len() - pull;
-                    self.lines.extend(self.scrollback.drain(start..));
+                    self.lines.extend(self.scrollback.drain(start..).map(widen));
                     self.lines.rotate_right(pull);
                 }
                 self.total_scrolled -= pull as u64;
@@ -1591,6 +1634,8 @@ impl Grid {
         let mut new_placements: Vec<Placement> = Vec::with_capacity(placement_offsets.len());
         let mut next_prompt = 0usize;
         let mut next_pl = 0usize;
+        // rows before this index end up in history, which keeps them compact
+        let history = (total_rows - evicted).saturating_sub(target_rows);
         let mut source = physical.into_iter();
         for (li, (count, len, segments)) in logical.into_iter().enumerate() {
             let start = next_row;
@@ -1598,12 +1643,17 @@ impl Grid {
             if count == 1 && segments == 1 && start >= evicted {
                 // Keep the old buffer for an unbroken row. Request the
                 // actual width, not geometric growth for every line.
-                let mut row = source.next().unwrap().cells;
+                let mut row = Line { cells: source.next().unwrap().cells, wrapped: false };
                 row.truncate(len);
-                row.reserve_exact(new_cols - row.len());
-                row.resize(new_cols, Cell::default());
-                row.shrink_to_fit();
-                np.push(Line { cells: row, wrapped: false });
+                if np.len() < history {
+                    row.compact_history();
+                } else {
+                    let room = new_cols - row.len();
+                    row.reserve_exact(room);
+                    row.resize(new_cols, Cell::default());
+                    row.shrink_to_fit();
+                }
+                np.push(row);
             } else {
                 let rows = source.by_ref().take(count);
                 if next_row <= evicted {
@@ -1658,6 +1708,11 @@ impl Grid {
         let rows = target_rows;
         let live_start = np.len().saturating_sub(rows);
         self.lines = np.split_off(live_start);
+        // rewrapped rows were built at full width; the fast path above
+        // already left its rows compact, so this only touches padded ones
+        for line in &mut np {
+            line.compact_history();
+        }
         self.scrollback = np.into();
         while self.lines.len() < rows {
             self.lines.push(blank_line(new_cols));
@@ -2149,6 +2204,18 @@ impl Grid {
             return;
         }
         for i in self.region_bottom + 1 - n..=self.region_bottom {
+            let line = &mut self.lines[i];
+            if self.scrollback_limit > 0 && !line.wrapped && line.len() == self.cols {
+                let used = line.used_len();
+                if used < line.len() {
+                    // History gets an exact copy of the text. The full-width
+                    // buffer stays on screen as the new blank row.
+                    let kept = Line { cells: line[..used].to_vec(), wrapped: false };
+                    line[..used].fill(Cell::default());
+                    drop(self.push_scrollback(kept));
+                    continue;
+                }
+            }
             // The empty placeholder allocates nothing while we move the row.
             let removed = std::mem::replace(&mut self.lines[i], blank_line(0));
             self.lines[i] = match self.push_scrollback(removed) {
@@ -2820,7 +2887,8 @@ mod tests {
             let blank = blank_line(new);
             g.scroll_up(1);
             assert_eq!(g.lines[3], blank);
-            assert_eq!(g.scrollback[0].len(), old);
+            // the history row kept its text, compacted, not reset to a width
+            assert_eq!(g.scrollback[0].len(), 1);
             assert_eq!(g.scrollback[0][0].c, 'b');
             g.scroll_up(2);
             assert!(g.lines.iter().all(|l| *l == blank));
@@ -2873,14 +2941,81 @@ mod tests {
 
     #[test]
     fn full_scrollback_recycles_the_evicted_row() {
+        // A row with no padding moves into history whole, and the row it
+        // evicts comes back as the new blank screen row.
         let mut g = Grid::new(2, 3);
         g.set_scrollback_limit(1);
         let oldest = g.lines[0].cells.as_ptr();
+        for line in &mut g.lines {
+            line.fill(Cell { c: 'x', ..Cell::default() });
+        }
         g.scroll_up(1);
+        g.lines[0].fill(Cell { c: 'y', ..Cell::default() });
         g.scroll_up(1);
         assert_eq!(g.lines[1].cells.as_ptr(), oldest);
         assert!(g.lines[1].iter().all(|cell| *cell == Cell::default()));
         assert_eq!(g.scrollback.len(), 1);
+        assert_eq!(g.scrollback[0][0].c, 'y');
+    }
+
+    #[test]
+    fn padded_rows_enter_history_compact_and_keep_their_screen_buffer() {
+        let mut g = Grid::new(2, 8);
+        g.set_scrollback_limit(2);
+        let buffers: Vec<_> = g.lines.iter().map(|l| l.cells.as_ptr()).collect();
+        for text in ["ab", "", "cd"] {
+            for c in text.chars() {
+                g.put_char(c);
+            }
+            g.carriage_return();
+            g.linefeed();
+        }
+        // only history copies text; the screen rows are the original two
+        let mut now: Vec<_> = g.lines.iter().map(|l| l.cells.as_ptr()).collect();
+        now.sort();
+        let mut before = buffers.clone();
+        before.sort();
+        assert_eq!(now, before);
+        assert!(g.lines.iter().all(|l| l.len() == 8 && l.capacity() == 8));
+        assert_eq!(g.scrollback.len(), 2);
+        assert_eq!(g.scrollback[0].iter().map(|c| c.c).collect::<String>(), "ab");
+        assert_eq!(g.scrollback[0].capacity(), 2);
+        assert!(g.scrollback[1].is_empty() && g.scrollback[1].capacity() == 0);
+        assert_eq!(g.lines[0].iter().map(|c| c.c).collect::<String>(), "cd      ");
+        // a colored blank is content, not padding
+        let red = Cell { bg: Color::Indexed(1), ..Cell::default() };
+        g.lines[0].fill(Cell::default());
+        g.lines[0][5] = red;
+        g.cursor.row = 1;
+        g.linefeed();
+        assert_eq!(g.scrollback[1].len(), 6);
+        assert_eq!(g.scrollback[1][5], red);
+    }
+
+    #[test]
+    fn compact_history_reads_as_padded_rows() {
+        let mut g = Grid::new(2, 10);
+        for text in ["one two", "", "three"] {
+            for c in text.chars() {
+                g.put_char(c);
+            }
+            g.carriage_return();
+            g.linefeed();
+        }
+        assert_eq!(g.scrollback.len(), 2);
+        assert!(g.scrollback.iter().all(|l| l.len() < 10));
+        g.scroll_view(2);
+        // double-click past the text selects the blank run to the margin
+        assert_eq!(g.word_bounds(0, 8), (7, 9));
+        assert_eq!(g.word_bounds(1, 4), (0, 9));
+        assert_eq!(g.word_bounds(0, 1), (0, 2));
+        let base = g.abs_base();
+        assert_eq!(g.selected_text((base, 0), (base + 2, 9), false), "one two\n\nthree");
+        assert_eq!(g.search("two", false).hits.len(), 1);
+        // growing the screen pulls history back at full width
+        g.resize(4, 10);
+        assert!(g.lines.iter().all(|l| l.len() == 10));
+        assert_eq!(g.lines[0].iter().map(|c| c.c).collect::<String>(), "one two   ");
     }
 
     #[test]
@@ -4255,9 +4390,13 @@ mod tests {
         }
         g.resize(2, 100);
         assert_eq!(g.scrollback.len(), 5);
-        for line in g.scrollback.iter().chain(&g.lines) {
+        for line in &g.lines {
             assert_eq!(line.capacity(), 100);
             assert!(line[76..].iter().all(|cell| *cell == Cell::default()));
+        }
+        // history keeps only the text, at its exact size
+        for line in &g.scrollback {
+            assert_eq!((line.len(), line.capacity()), (76, 76));
         }
     }
 
