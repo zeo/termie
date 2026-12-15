@@ -1048,20 +1048,33 @@ impl Grid {
         let mut truncated = false;
         let mut budget_exhausted = false;
         let built = self.each_logical_run_newest(&mut build_budget, case, |text, map| {
-            if text.len() >= needle.len() {
-                for start in (0..=(text.len() - needle.len())).rev() {
-                    if match_budget < needle.len() {
-                        budget_exhausted = true;
-                        return false;
-                    }
-                    match_budget -= needle.len();
-                    if text[start] == needle[0] && text[start..start + needle.len()] == needle[..] {
+            let width = needle.len();
+            if text.len() >= width {
+                let positions = text.len() - width + 1;
+                // The newest positions are tested first. Charge the same
+                // nominal work even if their first character cannot match.
+                let full_charge = positions.saturating_mul(width);
+                let affordable = if full_charge <= match_budget {
+                    positions
+                } else {
+                    match_budget / width
+                };
+                let first = positions - affordable;
+                for (offset, &head) in text[first..positions].iter().enumerate().rev() {
+                    let start = first + offset;
+                    if head == needle[0] && text[start..start + width] == needle[..] {
                         if out.len() == limit {
+                            match_budget -= (positions - start) * width;
                             truncated = true;
                             return false;
                         }
-                        push_hit(&mut out, self.search_hit(map, start, start + needle.len()), limit);
+                        push_hit(&mut out, self.search_hit(map, start, start + width), limit);
                     }
+                }
+                match_budget -= affordable * width;
+                if affordable != positions {
+                    budget_exhausted = true;
+                    return false;
                 }
             }
             true
