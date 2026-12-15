@@ -1,5 +1,5 @@
 //! a fast, non-cryptographic hasher for our own internal hash-map keys (glyph
-//! atlas cache, cluster intern table). the std HashMap defaults to SipHash, which
+//! atlas cache, virtual placement IDs). the std HashMap defaults to SipHash, which
 //! is DoS-resistant but slow — overkill for keys we generate ourselves. this is
 //! the well-known FxHash (multiply-rotate-xor, as used by rustc) hand-rolled so
 //! no dependency is added. it is NOT collision-resistant against adversarial

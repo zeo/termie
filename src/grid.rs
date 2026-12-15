@@ -6,6 +6,8 @@ use crate::color::Color;
 const MAX_LINKS: usize = 4096;
 const MAX_LINK_BYTES: usize = 4096;
 const LINEAR_LINKS: usize = 32;
+const MAX_CLUSTERS: usize = 16_384;
+const LINEAR_CLUSTERS: usize = 12;
 // ID 0 is the sentinel; keep the first three targets on the direct path.
 const FIRST_INDEXED_LINK: usize = 4;
 const MAX_FIND_SEED_CHARS: usize = 128;
@@ -288,58 +290,96 @@ fn word_class_at(line: &Line, col: usize) -> u8 {
     }
 }
 
-/// Larger OSC 8 tables use randomized hashing for external text. Slots
-/// hold only IDs: the target stays in the append-only table, exactly once.
+/// Randomized index for OSC 8 targets and grapheme clusters. Slots
+/// hold only IDs: the text stays in the append-only table, exactly once.
 #[derive(Default)]
-struct LinkIndex {
+struct StringIndex {
     hash: std::collections::hash_map::RandomState,
     ids: Vec<u16>,
     // Avoid rehashing a repeated target or alternating pair.
     recent: [u16; 2],
 }
 
-impl LinkIndex {
-    fn slot(&self, links: &[Box<str>], uri: &str) -> usize {
+impl StringIndex {
+    fn slot(&self, strings: &[Box<str>], text: &str) -> usize {
         use std::hash::BuildHasher;
 
         let mask = self.ids.len() - 1;
-        let mut slot = self.hash.hash_one(uri) as usize & mask;
+        let mut slot = self.hash.hash_one(text) as usize & mask;
         loop {
             let id = self.ids[slot];
-            if id == 0 || links[id as usize].as_ref() == uri {
+            if id == 0 || strings[id as usize].as_ref() == text {
                 return slot;
             }
             slot = (slot + 1) & mask;
         }
     }
 
-    fn intern(&mut self, links: &mut Vec<Box<str>>, uri: &str) -> u16 {
+    // IDs below FIRST are handled directly by the caller, including
+    // the empty sentinel at zero. Each table keeps its existing ID cap.
+    fn intern<const FIRST: usize, const LIMIT: usize>(
+        &mut self,
+        strings: &mut Vec<Box<str>>,
+        text: &str,
+    ) -> u16 {
+        const { assert!(LIMIT <= u16::MAX as usize + 1) };
         for id in self.recent {
-            if links[id as usize].as_ref() == uri {
+            if strings[id as usize].as_ref() == text {
                 return id;
             }
         }
         // Keep at least half the slots empty, including after this insert.
-        // At MAX_LINKS the entire slot array is 16 KiB.
-        if self.ids.len() < 2 * links.len() {
-            self.ids = vec![0; 2 * links.len().next_power_of_two()];
-            for (id, target) in links.iter().enumerate().skip(FIRST_INDEXED_LINK) {
-                let slot = self.slot(links, target);
+        // At the caps the array is 16 KiB for links, 64 KiB for clusters.
+        if self.ids.len() < 2 * strings.len() {
+            self.ids = vec![0; 2 * strings.len().next_power_of_two()];
+            for (id, target) in strings.iter().enumerate().skip(FIRST) {
+                let slot = self.slot(strings, target);
                 self.ids[slot] = id as u16;
             }
         }
-        let slot = self.slot(links, uri);
+        let slot = self.slot(strings, text);
         let mut id = self.ids[slot];
         if id == 0 {
-            if links.len() >= MAX_LINKS {
+            if strings.len() >= LIMIT {
                 return 0;
             }
-            id = links.len() as u16;
-            links.push(uri.into());
+            id = strings.len() as u16;
+            strings.push(text.into());
             self.ids[slot] = id;
         }
         self.recent = [id, self.recent[0]];
         id
+    }
+}
+
+/// Keep recurring short graphemes off the randomized hash path.
+/// A collision only evicts a hint, never a table entry.
+struct ClusterIndex {
+    index: StringIndex,
+    recent: [u16; 128],
+}
+
+impl Default for ClusterIndex {
+    fn default() -> Self {
+        Self { index: StringIndex::default(), recent: [0; 128] }
+    }
+}
+
+impl ClusterIndex {
+    fn intern(&mut self, strings: &mut Vec<Box<str>>, s: &str) -> u32 {
+        let bytes = s.as_bytes();
+        let last = bytes.len() - 1;
+        // Mix bytes from the base and combining marks, then verify the
+        // full text. Misses always use the randomized index.
+        let slot = (bytes[0] as usize + 11 * bytes[last / 2] as usize + 41 * bytes[last] as usize)
+            % self.recent.len();
+        let hint = self.recent[slot];
+        if strings[hint as usize].as_ref() == s {
+            return hint as u32;
+        }
+        let id = self.index.intern::<1, MAX_CLUSTERS>(strings, s);
+        self.recent[slot] = id;
+        id as u32
     }
 }
 
@@ -380,14 +420,14 @@ pub struct Grid {
     /// OSC 8 hyperlink targets; a cell's link id indexes here, 0 = none and
     /// links[0] is the empty sentinel
     links: Vec<Box<str>>,
-    link_index: Option<Box<LinkIndex>>,
+    link_index: Option<Box<StringIndex>>,
     /// grapheme clusters; a cell's cluster id indexes here, 0 = none and
     /// clusters[0] is the empty sentinel
-    clusters: Vec<String>,
+    clusters: Vec<Box<str>>,
     /// reverse index (cluster text -> id) so interning is O(1) instead of a
     /// linear scan of `clusters` — matters for varied non-Latin text where the
     /// table grows toward its cap
-    cluster_index: FxHashMap<String, u32>,
+    cluster_index: Option<Box<ClusterIndex>>,
     /// reused scratch for building a cluster's text in append_combining, so the
     /// common (already-interned) combining char costs no per-mark allocation
     cluster_scratch: String,
@@ -545,8 +585,8 @@ impl Grid {
             scrollback_limit: 10_000,
             links: vec![Box::default()],
             link_index: None,
-            clusters: vec![String::new()],
-            cluster_index: FxHashMap::default(),
+            clusters: vec![Box::default()],
+            cluster_index: None,
             cluster_scratch: String::new(),
             placements: Vec::new(),
             virtual_placements: FxHashMap::default(),
@@ -2265,7 +2305,7 @@ impl Grid {
         }
         if indexed {
             let index = self.link_index.get_or_insert_with(Default::default);
-            return index.intern(&mut self.links, uri);
+            return index.intern::<FIRST_INDEXED_LINK, MAX_LINKS>(&mut self.links, uri);
         }
         let id = self.links.len() as u16;
         self.links.push(uri.into());
@@ -2273,19 +2313,23 @@ impl Grid {
     }
 
     fn intern_cluster(&mut self, s: &str) -> u32 {
-        if let Some(&i) = self.cluster_index.get(s) {
-            return i;
-        }
-        // cap the table so a long session of distinct combining/ZWJ sequences
-        // can't grow it without bound; past the cap a cell falls back to its base
-        // char (cluster 0)
-        if self.clusters.len() >= 16384 {
+        if s.is_empty() {
             return 0;
         }
-        let id = self.clusters.len() as u32;
-        self.clusters.push(s.to_string());
-        self.cluster_index.insert(s.to_string(), id);
-        id
+        // A few recurring accents and emoji are common. Avoid allocating
+        // a reverse index until there are enough entries to warrant one.
+        if self.clusters.len() <= LINEAR_CLUSTERS {
+            if let Some(i) = self.clusters[1..].iter().position(|text| text.as_ref() == s) {
+                return (i + 1) as u32;
+            }
+            let id = self.clusters.len() as u32;
+            self.clusters.push(s.into());
+            return id;
+        }
+        // A full table still resolves known clusters; new ones fall back
+        // to the base character (ID 0). Keep the original sentinel and cap.
+        let index = self.cluster_index.get_or_insert_with(Default::default);
+        index.intern(&mut self.clusters, s)
     }
 
     /// the grapheme string for a cluster id (empty for 0 or out of range)
@@ -2293,7 +2337,7 @@ impl Grid {
         if id == 0 {
             return "";
         }
-        self.clusters.get(id as usize).map(String::as_str).unwrap_or("")
+        self.clusters.get(id as usize).map(AsRef::as_ref).unwrap_or("")
     }
 
     /// the cell the last glyph landed in: the cursor column when a wrap is
@@ -3137,6 +3181,37 @@ mod tests {
             g.intern_cluster(&format!("z{i}"));
         }
         assert_eq!(g.intern_cluster("definitely-new-after-cap"), 0);
+        assert_eq!(g.clusters.len(), MAX_CLUSTERS);
+        assert_eq!(g.intern_cluster("a\u{0301}"), a);
+        assert_eq!(g.intern_cluster("b\u{0301}"), b);
+        for i in (0..MAX_CLUSTERS - 3).rev() {
+            let text = format!("z{i}");
+            let id = g.intern_cluster(&text);
+            assert_eq!(id as usize, i + 3);
+            assert_eq!(g.cluster_str(id), text);
+        }
+    }
+
+    #[test]
+    fn cluster_hints_compare_entire_text_and_handle_the_linear_transition() {
+        let mut g = Grid::new(2, 8);
+        assert_eq!(g.intern_cluster(""), 0);
+        for i in 0..LINEAR_CLUSTERS {
+            assert_eq!(g.intern_cluster(&format!("a{i}")), i as u32 + 1);
+        }
+        assert!(g.cluster_index.is_none());
+        assert_eq!(g.intern_cluster("a0"), 1);
+        assert!(g.cluster_index.is_some());
+        // Equal first, middle and last bytes force a hint collision.
+        let a = "a\u{301}\u{300}\u{301}";
+        let b = "a\u{302}\u{300}\u{301}";
+        let first = g.intern_cluster(a);
+        let second = g.intern_cluster(b);
+        assert_ne!(first, second);
+        for _ in 0..3 {
+            assert_eq!(g.intern_cluster(a), first);
+            assert_eq!(g.intern_cluster(b), second);
+        }
     }
 
     // direct coverage of char_width, including the ASCII fast path + its boundaries
