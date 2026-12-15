@@ -205,6 +205,8 @@ pub struct GlyphAtlas {
     label_small: FontMetrics,
     /// pen advances for [label, label_small], indexed by advance_slot
     advances: [[f32; ADVANCE_N]; 2],
+    /// Pixel sizes of the two measured label tables, zero after a font-db change.
+    advance_px: [f32; 2],
     /// the bundled default content family, used when no override is present
     default_family: &'static str,
 
@@ -298,6 +300,7 @@ impl GlyphAtlas {
             label: sized_metrics(chrome_pt + 1.0, scale, sans, true),
             label_small: sized_metrics(chrome_pt - 1.0, scale, sans, true),
             advances: [[0.0; ADVANCE_N]; 2],
+            advance_px: [0.0; 2],
             default_family: maple,
             data: Vec::new(),
             dim: 1024,
@@ -477,6 +480,7 @@ impl GlyphAtlas {
             return false;
         }
         self.system_loaded = true;
+        self.advance_px = [0.0; 2];
         if let Some(db) = self.font_scan.take().and_then(|rx| rx.recv().ok()) {
             *self.font_system.db_mut() = db;
         } else {
@@ -578,7 +582,13 @@ impl GlyphAtlas {
         self.small = self.measure(self.small);
         self.label = self.measure(self.label);
         self.label_small = self.measure(self.label_small);
-        self.advances = [self.measure_advances(self.label), self.measure_advances(self.label_small)];
+        // Grid zoom and font changes don't change the chrome families or
+        // weights. Avoid shaping 194 label glyphs unless their size or db changed.
+        let px = [self.label.px, self.label_small.px];
+        if self.advance_px != px {
+            self.advances = [self.measure_advances(self.label), self.measure_advances(self.label_small)];
+            self.advance_px = px;
+        }
     }
 
     /// shape the advance table one char at a time; kerning is dropped, which
@@ -1497,6 +1507,28 @@ fn to_alpha(data: &[u8], w: usize, h: usize, content: SwashContent) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn label_advances_follow_chrome_scale_and_font_discovery_not_grid_zoom() {
+        let mut a = GlyphAtlas::new(14.0, 12.5, 1.0, None, 1.32);
+        let original = a.advances;
+        a.reconfigure(20.0, 12.5, 1.0, None, 1.6, 700);
+        assert_eq!(a.advances, original);
+        // The small size can round up while the large size stays put.
+        a.reconfigure(20.0, 12.5, 1.52, None, 1.6, 700);
+        let old_px = a.advance_px;
+        a.reconfigure(20.0, 12.5, 1.53, None, 1.6, 700);
+        assert_eq!(a.advance_px[0], old_px[0]);
+        assert_ne!(a.advance_px[1], old_px[1]);
+        assert_eq!(a.advances, GlyphAtlas::new(20.0, 12.5, 1.53, None, 1.6).advances);
+
+        a.load_system_fonts();
+        assert_eq!(a.advance_px, [0.0; 2]);
+        a.reconfigure(14.0, 12.5, 1.53, None, 1.32, 400);
+        assert_eq!(a.advance_px, [a.label.px, a.label_small.px]);
+        let expected = [a.measure_advances(a.label), a.measure_advances(a.label_small)];
+        assert_eq!(a.advances, expected);
+    }
 
     #[test]
     fn font_features_parse_on_off_and_values() {
