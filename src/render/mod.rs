@@ -3907,6 +3907,15 @@ impl Renderer {
 
         for r in 0..grid.rows {
             let line = grid.line_at(r);
+            if let Some(bg) = line.erased_bg() && line.len() >= grid.cols {
+                if !matches!(bg, Color::DefaultBg) {
+                    let color = palette.resolve_bg(bg);
+                    if color != palette.bg {
+                        Self::push_rect(out, ox, oy + r as f32 * cell_h, grid.cols as f32 * cell_w, cell_h, color, 1.0);
+                    }
+                }
+                continue;
+            }
             // Ordinary rows have no background quads. Inverse cells can
             // paint their foreground as a background even on a plain row.
             let cells = &line[..line.len().min(grid.cols)];
@@ -4004,6 +4013,8 @@ impl Renderer {
             let selected_row = sel_norm.filter(|(s, e, _)| r >= s.0 && r <= e.0);
             let end = if link.is_some_and(|(lr, _, _)| r == lr) {
                 grid.cols
+            } else if line.erased_bg().is_some() {
+                if show_cursor && r == crow { (ccol + 1).min(grid.cols) } else { 0 }
             } else {
                 let cells = &line[..line.len().min(grid.cols)];
                 let ink = cells

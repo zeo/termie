@@ -272,13 +272,31 @@ impl Default for Cursor {
 /// one row of cells plus whether it soft-wrapped into the next row. derefs to
 /// the cell Vec so existing indexing/iteration is unchanged; the wrapped flag
 /// lets resize rejoin logical lines and rewrap them to a new width
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, Debug)]
 pub struct Line {
+    // Only true when all cells are spaces in the same foreground and
+    // background with no links, clusters or attributes. Any mutable
+    // access invalidates this hint; false never means the row has ink.
+    blank: bool,
     cells: Vec<Cell>,
     pub wrapped: bool,
 }
 
+impl PartialEq for Line {
+    fn eq(&self, other: &Self) -> bool {
+        self.wrapped == other.wrapped && self.cells == other.cells
+    }
+}
+
 impl Line {
+    pub fn erased_bg(&self) -> Option<Color> {
+        if self.blank { self.cells.first().map(|c| c.bg) } else { None }
+    }
+
+    fn already_blank(&self, blank: &Cell) -> bool {
+        self.blank && self.cells.first() == Some(blank)
+    }
+
     fn reset_blank(&mut self) {
         // Group the 24-byte cells into wider stores on long rows.
         let (pairs, tail) = self.cells.as_chunks_mut::<2>();
@@ -287,6 +305,7 @@ impl Line {
         }
         tail.fill(Cell::default());
         self.wrapped = false;
+        self.blank = true;
     }
 
     fn last_text_col(&self) -> Option<usize> {
@@ -324,6 +343,7 @@ impl std::ops::Deref for Line {
 
 impl std::ops::DerefMut for Line {
     fn deref_mut(&mut self) -> &mut Vec<Cell> {
+        self.blank = false;
         &mut self.cells
     }
 }
@@ -512,19 +532,20 @@ fn rewrap_rows(
             left -= n;
             src = &src[n..];
             if cells.len() == width {
-                out.push(Line { cells: std::mem::take(&mut cells), wrapped: left > 0 });
+                out.push(Line { blank: false, cells: std::mem::take(&mut cells), wrapped: left > 0 });
             }
         }
     }
     debug_assert_eq!(left, 0);
     if !cells.is_empty() || len == 0 {
         cells.resize(width, Cell::default());
-        out.push(Line { cells, wrapped: false });
+        out.push(Line { blank: false, cells, wrapped: false });
     }
 }
 
 fn blank_line(cols: usize) -> Line {
     Line {
+        blank: true,
         cells: vec![Cell::default(); cols],
         wrapped: false,
     }
@@ -1643,7 +1664,7 @@ impl Grid {
             if count == 1 && segments == 1 && start >= evicted {
                 // Keep the old buffer for an unbroken row. Request the
                 // actual width, not geometric growth for every line.
-                let mut row = Line { cells: source.next().unwrap().cells, wrapped: false };
+                let mut row = Line { blank: false, cells: source.next().unwrap().cells, wrapped: false };
                 row.truncate(len);
                 if np.len() < history {
                     row.compact_history();
@@ -2137,7 +2158,7 @@ impl Grid {
             ..Cell::default()
         };
         for line in &mut self.lines {
-            line.cells.iter_mut().for_each(|c| *c = cell);
+            line.iter_mut().for_each(|c| *c = cell);
             line.wrapped = false;
         }
         self.region_top = 0;
@@ -2210,7 +2231,7 @@ impl Grid {
                 if used < line.len() {
                     // History gets an exact copy of the text. The full-width
                     // buffer stays on screen as the new blank row.
-                    let kept = Line { cells: line[..used].to_vec(), wrapped: false };
+                    let kept = Line { blank: false, cells: line[..used].to_vec(), wrapped: false };
                     line[..used].fill(Cell::default());
                     drop(self.push_scrollback(kept));
                     continue;
@@ -2304,7 +2325,11 @@ impl Grid {
             _ => return,
         };
         let blank = self.blank_cell();
-        self.lines[self.cursor.row][range].fill(blank);
+        let line = &mut self.lines[self.cursor.row];
+        if !line.already_blank(&blank) {
+            line.cells[range.clone()].fill(blank);
+            line.blank = range == (0..line.len());
+        }
     }
 
     /// erase in display: 0 = cursor..end, 1 = start..=cursor, 2/3 = whole screen
@@ -2338,13 +2363,20 @@ impl Grid {
         let lines = &mut self.lines[rows];
         if self.cols <= 8 {
             for line in lines {
-                line[..self.cols].fill(blank);
+                line.cells[..self.cols].fill(blank);
+                line.blank = self.cols == line.len();
             }
         } else if let Some((first, rest)) = lines.split_first_mut() {
-            let template = &mut first[..self.cols];
-            template.fill(blank);
+            if !first.already_blank(&blank) {
+                first.cells[..self.cols].fill(blank);
+                first.blank = self.cols == first.len();
+            }
+            let template = &first.cells[..self.cols];
             for line in rest {
-                line[..self.cols].copy_from_slice(template);
+                if !line.already_blank(&blank) {
+                    line.cells[..self.cols].copy_from_slice(template);
+                    line.blank = self.cols == line.len();
+                }
             }
         }
     }
@@ -2357,7 +2389,7 @@ impl Grid {
             return;
         }
         let blank = self.blank_cell();
-        let line = &mut self.lines[self.cursor.row].cells;
+        let line: &mut Vec<Cell> = &mut self.lines[self.cursor.row];
         // Don't grow a fixed-width row just to truncate it. A recycled alt
         // row can still have its pre-resize width: in that case preserve
         // the length that n inserts clipped to the current margin would give.
@@ -4793,5 +4825,37 @@ mod tests {
         g.linefeed();
         assert_eq!(g.abs_base(), 1);
         assert_eq!(g.search("keep", false).hits, before);
+    }
+
+    #[test]
+    fn erased_row_marker_does_not_change_eq_size_or_write_behavior() {
+        assert_eq!(size_of::<Line>(), size_of::<(Vec<Cell>, bool)>());
+        let mut g = Grid::new(4, 120);
+        let same = g.lines.clone();
+        g.lines[0][0] = Cell::default();
+        assert_eq!(g.lines, same);
+        g.cursor.bg = Color::Indexed(4);
+        g.erase_in_display(2);
+        assert!(g.lines.iter().all(|l| l.blank));
+        g.goto(2, 30);
+        g.cursor.bg = Color::Indexed(6);
+        g.insert_chars(3);
+        assert!(!g.lines[2].blank);
+        g.cursor.bg = Color::Indexed(4);
+        g.erase_in_display(2);
+        assert!(g.lines.iter().flat_map(|l| l.iter()).all(|c| c.bg == Color::Indexed(4)));
+        g.screen_alignment_test();
+        g.erase_in_display(2);
+        assert!(g.lines.iter().flat_map(|l| l.iter()).all(|c| c.c == ' '));
+        g.lines[1].wrapped = true;
+        g.cursor.fg = Color::Rgb(10, 20, 30);
+        g.erase_in_display(2);
+        assert!(g.lines[1].wrapped);
+        assert!(
+            g.lines
+                .iter()
+                .flat_map(|l| l.iter())
+                .all(|c| c.fg == Color::Rgb(10, 20, 30))
+        );
     }
 }
