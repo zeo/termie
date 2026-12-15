@@ -136,6 +136,21 @@ impl SixelDecoder {
         if w == 0 || h == 0 {
             return None;
         }
+        // A fitting raster already lives in this canvas. Pack narrower
+        // rows forwards, then zero any transparent bottom padding; it
+        // can still contain source pixels after the stride changes.
+        if w <= self.alloc_w && h <= self.alloc_h {
+            if w != self.alloc_w {
+                for row in 1..self.max_y {
+                    let src = row * self.alloc_w * 4;
+                    self.canvas.copy_within(src..src + w * 4, row * w * 4);
+                }
+                self.canvas.truncate(self.max_y * w * 4);
+            }
+            self.canvas.resize(w * h * 4, 0);
+            let pixels = self.canvas.into_boxed_slice().into_vec();
+            return Some((w as u32, h as u32, pixels));
+        }
         let mut out = vec![0u8; w * h * 4];
         let copy_w = self.alloc_w.min(w);
         for row in 0..self.max_y.min(h) {
@@ -226,8 +241,31 @@ impl SixelDecoder {
         if w <= self.alloc_w && h <= self.alloc_h {
             return;
         }
-        let nw = self.alloc_w.max(w).max(64).next_power_of_two().min(MAX_W);
-        let nh = self.alloc_h.max(h).max(64).next_power_of_two().min(MAX_H);
+        // Never grow more than normal based on an untrusted header.
+        // Narrow at most one step between powers of two, even when
+        // the stream changes raster attributes before every draw.
+        fn extent(current: usize, needed: usize, declared: usize) -> usize {
+            if needed <= current {
+                return current;
+            }
+            let next = needed.max(64).next_power_of_two();
+            if (current == 0 || current.is_power_of_two()) && (needed..next).contains(&declared) {
+                declared
+            } else {
+                next
+            }
+        }
+        let nw = extent(self.alloc_w, w, self.raster_w).min(MAX_W);
+        let nh = extent(self.alloc_h, h, self.raster_h).min(MAX_H);
+        // Preserve the stride and grow in place for ordinary bands.
+        // Leave large sparse jumps to a fresh zeroed allocation below.
+        if nw == self.alloc_w && nh <= self.alloc_h * 2 {
+            let bytes = nw * nh * 4;
+            self.canvas.reserve_exact(bytes - self.canvas.len());
+            self.canvas.resize(bytes, 0);
+            self.alloc_h = nh;
+            return;
+        }
         let mut next = vec![0u8; nw * nh * 4];
         for row in 0..self.max_y {
             let src = row * self.alloc_w * 4;
@@ -323,6 +361,47 @@ mod tests {
         assert_eq!((w, h), (4, 8));
         assert_eq!(px(&rgba, w, 0, 0), [255, 255, 255, 255]);
         assert_eq!(px(&rgba, w, 3, 7), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn fitting_canvas_is_handed_off_and_narrow_rows_leave_no_stale_pixels() {
+        let mut d = SixelDecoder::default();
+        for &b in b"\"1;1;64;64!64~" {
+            d.put(b);
+        }
+        let ptr = d.canvas.as_ptr();
+        let (_, _, rgba) = d.finish().unwrap();
+        assert_eq!(rgba.as_ptr(), ptr);
+
+        // Late raster attributes add transparent rows after the 64-wide
+        // canvas is packed down to a three-pixel stride.
+        let (w, h, rgba) = decode(b"#2!3~\"1;1;3;32").unwrap();
+        assert_eq!((w, h), (3, 32));
+        assert_eq!(rgba.capacity(), rgba.len());
+        for pixel in rgba[..6 * 3 * 4].as_chunks::<4>().0 {
+            assert_eq!(pixel[3], 255);
+        }
+        assert!(rgba[6 * 3 * 4..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn changing_raster_hints_do_not_force_growth_or_lose_earlier_bands() {
+        let mut d = SixelDecoder::default();
+        for &b in b"\"1;1;4096;4096#2@" {
+            d.put(b);
+        }
+        assert_eq!((d.alloc_w, d.alloc_h), (64, 64));
+        for &b in b"-\"1;1;65;65#1!65~-\"1;1;66;66#3!66~" {
+            d.put(b);
+        }
+        assert_eq!(d.alloc_w, 128); // return to geometric growth
+        let (w, h, rgba) = d.finish().unwrap();
+        assert_eq!((w, h), (66, 66));
+        assert_eq!(px(&rgba, w, 0, 0)[3], 255);
+        assert_eq!(px(&rgba, w, 64, 6)[3], 255);
+        assert_eq!(px(&rgba, w, 65, 6)[3], 0);
+        assert_eq!(px(&rgba, w, 65, 17)[3], 255);
+        assert_eq!(px(&rgba, w, 65, 65)[3], 0);
     }
 
     #[test]
