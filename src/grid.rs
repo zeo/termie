@@ -30,6 +30,16 @@ pub struct SearchMatches {
     pub budget_exhausted: bool,
 }
 
+fn push_hit(hits: &mut Vec<SearchHit>, hit: SearchHit, limit: usize) {
+    // At 100k hits, doubling from 65536 would pin nearly an extra MiB
+    // while Find is open. Leave normal growth alone until the last step.
+    let cap = hits.capacity();
+    if hits.len() == cap && cap > limit / 2 && cap < limit {
+        hits.reserve_exact(limit - cap);
+    }
+    hits.push(hit);
+}
+
 /// an sgr pen as the parameters and final byte of a CSI ("0;1;38:2:255:0:0m"),
 /// with colon subparams for extended color and underline style
 pub fn sgr_pen(fg: Color, bg: Color, a: &Attrs) -> String {
@@ -166,6 +176,12 @@ pub struct Cell {
 // the packing above exists for this; grids hold rows x cols x scrollback of these
 const _: () = assert!(std::mem::size_of::<Cell>() == 24);
 
+impl Cell {
+    fn has_text(&self) -> bool {
+        self.cluster != 0 || !matches!(self.c, ' ' | '\0')
+    }
+}
+
 impl Default for Cell {
     fn default() -> Self {
         Cell {
@@ -261,7 +277,7 @@ impl Line {
     }
 
     fn last_text_col(&self) -> Option<usize> {
-        self.iter().rposition(|cell| cell.cluster != 0 || !matches!(cell.c, ' ' | '\0'))
+        self.iter().rposition(Cell::has_text)
     }
 }
 
@@ -952,7 +968,7 @@ impl Grid {
                             truncated = true;
                             return false;
                         }
-                        out.push(self.search_hit(map, start, start + needle.len()));
+                        push_hit(&mut out, self.search_hit(map, start, start + needle.len()), limit);
                     }
                 }
             }
@@ -991,7 +1007,7 @@ impl Grid {
             let remaining = limit.saturating_sub(out.len());
             let found = matcher.find_all(text, &mut match_budget, remaining);
             for &(s, e) in found.matches.iter().rev() {
-                out.push(self.search_hit(map, s, e));
+                push_hit(&mut out, self.search_hit(map, s, e), limit);
             }
             truncated |= found.truncated;
             budget_exhausted |= found.budget_exhausted;
@@ -1211,20 +1227,25 @@ impl Grid {
                     (if abs == b.0 { (b.1 + 1).min(self.cols) } else { self.cols }).min(len),
                 )
             };
+            // Soft wraps flow directly into the next row; padding there
+            // can be significant. Hard breaks and block rows trim blanks.
+            let wrapped = !block && line.wrapped && abs != hi;
+            let cells = &line[from..to.max(from)];
+            let end = if wrapped {
+                cells.len()
+            } else {
+                cells.iter().rposition(Cell::has_text).map_or(0, |i| i + 1)
+            };
             let row_start = out.len();
-            for cell in &line[from..to.max(from)] {
+            for cell in &cells[..end] {
                 if cell.cluster != 0 {
                     out.push_str(self.cluster_str(cell.cluster));
                 } else if cell.c != '\0' {
                     out.push(cell.c);
                 }
             }
-            // a soft-wrapped row flows straight into the next: the break was
-            // the terminal's, not the text's, so copy it unbroken and keep its
-            // exact cells (trimming could eat spaces mid-logical-line). block
-            // mode is a column extract — every row stays its own line there
-            let wrapped = !block && line.wrapped && abs != hi;
-            if !wrapped {
+            // A cluster may itself end in a space (e.g. after a ZWJ).
+            if !wrapped && out.ends_with(' ') {
                 let used = out[row_start..].trim_end_matches(' ').len();
                 out.truncate(row_start + used);
             }
@@ -3926,6 +3947,19 @@ mod tests {
     }
 
     #[test]
+    fn copying_padding_skips_allocation_and_preserves_a_wide_lead() {
+        let mut g = Grid::new(1, 400);
+        g.put_char('界');
+        // Selecting only the trailing continuation and blanks is empty,
+        // even in reverse block mode. Never allocate a whole row to trim it.
+        let empty = g.selected_text((0, 399), (0, 1), true);
+        assert!(empty.is_empty());
+        assert_eq!(empty.capacity(), 0);
+        assert_eq!(g.selected_text((0, 0), (0, 399), false), "界");
+        assert_eq!(g.find_seed((0, 0), (0, 399), false).as_deref(), Some("界"));
+    }
+
+    #[test]
     fn copy_joins_soft_wrapped_lines() {
         let mut g = Grid::new(3, 4);
         // 6 chars into a 4-col grid: "abcd" soft-wraps into "ef"
@@ -4284,6 +4318,23 @@ mod tests {
         );
         assert!(regex_hits.truncated);
         assert!(!regex_hits.budget_exhausted);
+    }
+
+    #[test]
+    fn search_bounds_the_last_growth_without_reserving_for_a_miss() {
+        let mut g = Grid::new(1, 16);
+        for cell in g.lines[0].iter_mut() {
+            cell.c = 'x';
+        }
+        let plain = g.search_limited("x", true, 100, 11);
+        assert!(plain.truncated && !plain.budget_exhausted);
+        assert_eq!(plain.hits.len(), 11);
+        assert_eq!(plain.hits.capacity(), 11);
+        let re = crate::regex::Regex::compile("x", true).expect("compile");
+        let regex = g.search_regex_limited(&re, 100, 11);
+        assert_eq!(regex, plain);
+        assert_eq!(regex.hits.capacity(), 11);
+        assert_eq!(g.search("absent", true).hits.capacity(), 0);
     }
 
     #[test]

@@ -6375,10 +6375,11 @@ impl App {
 
     fn find_recompute_inner(&mut self, anchor: Option<(u64, usize)>, scroll: bool) {
         self.find_refresh_at = None;
-        let query = match &self.find {
-            Some(f) => f.query.clone(),
-            None => return,
-        };
+        let Some(find) = self.find.as_mut() else { return };
+        // Refresh already captured the anchor by value. Don't keep an old
+        // multi-megabyte hit list live while building its replacement.
+        find.matches = Vec::new();
+        let query = find.query.clone();
         let mut bad = false;
         let matches = if self.find_regex && !query.is_empty() {
             match regex::Regex::compile(&query, self.find_case) {
