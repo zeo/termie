@@ -3287,9 +3287,8 @@ fn pump_bytes(pane: &mut Pane, bytes: &[u8]) {
     pane.parser.advance(&mut pane.term, pass);
     // images are rare; only walk the list when the scanner actually split one out
     if !imgs.is_empty() {
-        let cmds: Vec<apc::KittyCmd> = imgs.iter().filter_map(|raw| apc::KittyCmd::parse(raw)).collect();
-        for cmd in &cmds {
-            handle_kitty(&mut pane.term, cmd);
+        for cmd in pane.apc.drain_commands() {
+            handle_kitty(&mut pane.term, &cmd);
         }
     }
 }

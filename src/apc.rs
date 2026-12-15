@@ -26,6 +26,28 @@ pub struct ApcScanner {
 }
 
 impl ApcScanner {
+    /// Consume complete commands in order, freeing the encoded payloads
+    /// as we go. The pane might be idle after this read.
+    pub fn drain_commands(&mut self) -> impl Iterator<Item = KittyCmd> {
+        self.kitty.drain(..).filter_map(|raw| KittyCmd::parse(&raw))
+    }
+
+    fn append_apc(&mut self, bytes: &[u8]) {
+        if bytes.len() > MAX_APC - self.apc.len() {
+            // Discard the allocation too: an overrun shouldn't pin a
+            // multi-megabyte scratch buffer until the next APC.
+            self.apc = Vec::new();
+            self.state = State::Normal;
+        } else {
+            // The final geometric growth can otherwise exceed MAX_APC.
+            let cap = self.apc.capacity();
+            if cap > MAX_APC / 2 && self.apc.len() + bytes.len() > cap {
+                self.apc.reserve_exact(MAX_APC - self.apc.len());
+            }
+            self.apc.extend_from_slice(bytes);
+        }
+    }
+
     /// split a chunk into (bytes for vte, completed kitty payloads). a kitty
     /// payload is the bytes between `ESC _` and `ESC \`, including the leading
     /// `G`. spans split across calls are buffered until complete. the returned
@@ -75,20 +97,12 @@ impl ApcScanner {
                 }
                 State::Apc => match chunk[i..].iter().position(|&b| b == 0x1b) {
                     Some(off) => {
-                        self.apc.extend_from_slice(&chunk[i..i + off]);
                         self.state = State::ApcEsc;
+                        self.append_apc(&chunk[i..i + off]);
                         i += off + 1;
-                        if self.apc.len() > MAX_APC {
-                            self.apc.clear();
-                            self.state = State::Normal;
-                        }
                     }
                     None => {
-                        self.apc.extend_from_slice(&chunk[i..]);
-                        if self.apc.len() > MAX_APC {
-                            self.apc.clear();
-                            self.state = State::Normal;
-                        }
+                        self.append_apc(&chunk[i..]);
                         break;
                     }
                 },
@@ -104,15 +118,10 @@ impl ApcScanner {
                         self.state = State::Normal;
                     } else if b == 0x1b {
                         // a literal ESC inside the payload; the next byte decides
-                        self.apc.push(0x1b);
+                        self.append_apc(&[0x1b]);
                     } else {
-                        self.apc.push(0x1b);
-                        self.apc.push(b);
                         self.state = State::Apc;
-                    }
-                    if self.apc.len() > MAX_APC {
-                        self.apc.clear();
-                        self.state = State::Normal;
+                        self.append_apc(&[0x1b, b]);
                     }
                 }
             }
@@ -230,6 +239,18 @@ mod tests {
         assert_eq!(pass, b"hibye");
         assert_eq!(kitty.len(), 1);
         assert_eq!(&kitty[0][..1], b"G");
+    }
+
+    #[test]
+    fn drain_preserves_order_skips_bad_commands_and_leaves_partial_input() {
+        let mut s = ApcScanner::default();
+        s.feed(b"\x1b_Gi=1;AQ==\x1b\\\x1b_Gi=x;\x1b\\\x1b_Gi=2;Ag==\x1b\\\x1b_Gi=3;");
+        let cmds: Vec<_> = s.drain_commands().map(|cmd| (cmd.id, cmd.payload)).collect();
+        assert_eq!(cmds, [(1, vec![1]), (2, vec![2])]);
+        assert!(s.kitty.is_empty());
+        s.feed(b"Aw==\x1b\\");
+        let cmd = s.drain_commands().next().unwrap();
+        assert_eq!((cmd.id, cmd.payload), (3, vec![3]));
     }
 
     #[test]
@@ -358,6 +379,7 @@ mod tests {
         let junk = vec![b'A'; MAX_APC + 1]; // overrun the cap with no ESC \
         let (_p, k) = s.feed(&junk);
         assert!(k.is_empty());
+        assert_eq!(s.apc.capacity(), 0);
         // resync'd to Normal: the now-orphaned ESC \ (string terminator) just
         // passes through to vte, and no kitty payload came from the oversized junk
         let (pass, kitty) = s.feed(b"\x1b\\after");
@@ -369,14 +391,17 @@ mod tests {
     fn repeated_escapes_cannot_bypass_the_apc_limit() {
         let mut scanner = ApcScanner::default();
         scanner.feed(b"\x1b_G");
-        scanner.feed(&vec![b'A'; MAX_APC - 1]);
+        scanner.feed(&vec![b'A'; MAX_APC - 2]);
+        scanner.feed(b"A");
+        assert_eq!(scanner.apc.len(), MAX_APC);
+        assert_eq!(scanner.apc.capacity(), MAX_APC);
         assert!(matches!(scanner.state, State::Apc));
 
         scanner.feed(b"\x1b");
         assert!(matches!(scanner.state, State::ApcEsc));
         scanner.feed(b"\x1b");
         assert!(matches!(scanner.state, State::Normal));
-        assert!(scanner.apc.is_empty());
+        assert_eq!(scanner.apc.capacity(), 0);
     }
 
     // KittyCmd::parse default-fill + malformed/None branches

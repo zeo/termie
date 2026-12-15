@@ -677,28 +677,43 @@ fn parse_ext_color_slice(s: &[u16]) -> Option<Color> {
     }
 }
 
-/// minimal base64 decode for OSC 52 clipboard payloads (skips padding and
-/// whitespace, returns None on an invalid character); also reused by the kitty
-/// graphics scanner for image payloads
-pub(crate) fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
-    fn val(c: u8) -> Option<u8> {
-        match c {
-            b'A'..=b'Z' => Some(c - b'A'),
-            b'a'..=b'z' => Some(c - b'a' + 26),
-            b'0'..=b'9' => Some(c - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
+/// Base64 for OSC 52 clipboard and kitty image payloads. Skip padding,
+/// CR and LF even within quartets; reject other non-alphabet bytes.
+pub(crate) fn base64_decode(mut input: &[u8]) -> Option<Vec<u8>> {
+    const VALUES: [u8; 256] = {
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut table = [u8::MAX; 256];
+        let mut i = 0;
+        while i < alphabet.len() {
+            table[alphabet[i] as usize] = i as u8;
+            i += 1;
         }
+        table
+    };
+
+    let mut out = Vec::with_capacity(input.len().div_ceil(4) * 3);
+    // Standard Kitty chunks contain contiguous quartets. A pad, line
+    // break or invalid byte sends the remaining input to the scalar path.
+    while let Some((&quad, rest)) = input.split_first_chunk::<4>() {
+        let [a, b, c, d] = quad.map(|byte| VALUES[byte as usize]);
+        if a | b | c | d == u8::MAX {
+            break;
+        }
+        out.extend_from_slice(&[a << 2 | b >> 4, b << 4 | c >> 2, c << 6 | d]);
+        input = rest;
     }
-    let mut out = Vec::new();
+
     let mut buf = 0u32;
     let mut bits = 0u32;
     for &c in input {
         if c == b'=' || c == b'\n' || c == b'\r' {
             continue;
         }
-        buf = (buf << 6) | val(c)? as u32;
+        let value = VALUES[c as usize];
+        if value == u8::MAX {
+            return None;
+        }
+        buf = (buf << 6) | value as u32;
         bits += 6;
         if bits >= 8 {
             bits -= 8;
@@ -2198,6 +2213,17 @@ mod tests {
         assert_eq!(t.grid.cursor.col, 9); // custom stop kept
         feed(&mut t, b"\t");
         assert_eq!(t.grid.cursor.col, 24); // new columns carry the default cadence
+    }
+
+    #[test]
+    fn base64_quartets_and_tails_keep_the_same_padding_and_error_rules() {
+        assert_eq!(base64_decode(b"+///AAEC"), Some(vec![251, 255, 255, 0, 1, 2]));
+        for data in [b"YWJjZA==".as_slice(), b"YWJjZA", b"YWJjZ=\r\nA=", b"YW\nJjZA=="] {
+            assert_eq!(base64_decode(data).as_deref(), Some(b"abcd".as_slice()));
+        }
+        for data in [b"YW J".as_slice(), b"YWJj\xffAAA", b"YWJjZA?"] {
+            assert_eq!(base64_decode(data), None);
+        }
     }
 
     #[test]
