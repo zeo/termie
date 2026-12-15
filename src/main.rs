@@ -4919,7 +4919,7 @@ impl App {
         if let Some(path) = settings.background_image.as_deref() {
             match image::load_png(std::path::Path::new(path)) {
                 Some(image) => {
-                    let image = image::downscale_rgba(&image.rgba, image.width, image.height, 1024);
+                    let image = image.into_fitted(1024);
                     renderer.set_background_image(Some(image), settings.background_image_opacity);
                 }
                 None => log::warn!("background_image: couldn't load {path} (png only)"),

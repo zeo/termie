@@ -26,24 +26,30 @@ pub fn downscale_rgba(rgba: &[u8], w: u32, h: u32, max_side: u32) -> (Vec<u8>, u
     let scale = max_side as f32 / w.max(h) as f32;
     let nw = ((w as f32 * scale).round() as u32).max(1);
     let nh = ((h as f32 * scale).round() as u32).max(1);
+    // Each output row samples the same source columns. Precompute the
+    // horizontal bounds once; non-integer ratios intentionally overlap.
+    let spans: Vec<_> = (0..nw).map(|x| {
+        let start = (x as u64 * w as u64 / nw as u64) as u32;
+        let end = (((x as u64 + 1) * w as u64).div_ceil(nw as u64) as u32).clamp(start + 1, w);
+        (start, end)
+    }).collect();
     let mut out = Vec::with_capacity((nw * nh * 4) as usize);
     for y in 0..nh {
         let sy0 = (y as u64 * h as u64 / nh as u64) as u32;
         let sy1 = (((y as u64 + 1) * h as u64).div_ceil(nh as u64) as u32).clamp(sy0 + 1, h);
-        for x in 0..nw {
-            let sx0 = (x as u64 * w as u64 / nw as u64) as u32;
-            let sx1 = (((x as u64 + 1) * w as u64).div_ceil(nw as u64) as u32).clamp(sx0 + 1, w);
+        for &(sx0, sx1) in &spans {
             let mut acc = [0u64; 4];
             for sy in sy0..sy1 {
-                for sx in sx0..sx1 {
-                    let i = ((sy * w + sx) * 4) as usize;
-                    for (c, a) in acc.iter_mut().enumerate() {
-                        *a += rgba[i + c] as u64;
+                let row = sy as usize * w as usize;
+                let run = &rgba[(row + sx0 as usize) * 4..(row + sx1 as usize) * 4];
+                for pixel in run.as_chunks::<4>().0 {
+                    for (a, &c) in acc.iter_mut().zip(pixel) {
+                        *a += c as u64;
                     }
                 }
             }
             let n = ((sy1 - sy0) * (sx1 - sx0)) as u64;
-            out.extend(acc.iter().map(|&a| (a / n) as u8));
+            out.extend_from_slice(&acc.map(|a| (a / n) as u8));
         }
     }
     (out, nw, nh)
@@ -67,6 +73,18 @@ pub struct Image {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+}
+
+impl Image {
+    /// A window owns its decoded background. If it already fits, hand
+    /// the original pixels directly to the renderer rather than cloning.
+    pub fn into_fitted(self, max_side: u32) -> (Vec<u8>, u32, u32) {
+        if self.width <= max_side && self.height <= max_side {
+            (self.rgba, self.width, self.height)
+        } else {
+            downscale_rgba(&self.rgba, self.width, self.height, max_side)
+        }
+    }
 }
 
 /// a display request from an a=T chunk: the c=/r= cell box, whether the
@@ -626,6 +644,30 @@ mod tests {
         assert!(s.get(1).is_some() && s.get(2).is_some());
         s.clear();
         assert!(s.get(1).is_none() && s.get(2).is_none());
+    }
+
+    #[test]
+    fn fitting_an_owned_background_only_resamples_oversized_images() {
+        let small = Image { key: 0, width: 3, height: 2, rgba: vec![5; 24] };
+        let ptr = small.rgba.as_ptr();
+        let (rgba, w, h) = small.into_fitted(3);
+        assert_eq!((w, h), (3, 2));
+        assert_eq!(rgba.as_ptr(), ptr);
+        let big = Image { key: 0, width: w, height: h, rgba };
+        assert_eq!(big.into_fitted(1), (vec![5; 4], 1, 1));
+    }
+
+    #[test]
+    fn fractional_boxes_overlap_in_both_axes_and_average_alpha() {
+        // 5x3 -> 3x2 uses columns 0..2, 1..4 and 3..5; both rows
+        // sample the middle source row. All four channels vary.
+        let src: Vec<u8> = (0..60).collect();
+        let (pixels, w, h) = downscale_rgba(&src, 5, 3, 3);
+        assert_eq!((w, h), (3, 2));
+        assert_eq!(pixels, [
+            12, 13, 14, 15, 18, 19, 20, 21, 24, 25, 26, 27,
+            32, 33, 34, 35, 38, 39, 40, 41, 44, 45, 46, 47,
+        ]);
     }
 
     // box-downscale halves a checkerboard into averaged pixels and leaves an
