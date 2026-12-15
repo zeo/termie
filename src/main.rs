@@ -129,8 +129,15 @@ fn read_text(reader: impl Read, limit: usize) -> Option<String> {
     if bytes.len() > limit {
         return None;
     }
-    let text = String::from_utf8_lossy(&bytes);
-    Some(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
+    let mut text = String::from_utf8(bytes)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
+    if text.starts_with('\u{feff}') {
+        text.remove(0);
+    }
+    // A read buffer can have almost twice the file's length. Don't
+    // retain that slack through a potentially large history replay.
+    text.shrink_to_fit();
+    Some(text)
 }
 
 fn read_text_file(path: &Path, limit: usize) -> Option<String> {
@@ -4409,58 +4416,67 @@ fn saved_buffer_tail(text: &str, max_bytes: usize) -> &str {
 
 /// a saved buffer reduced to text, line breaks and sgr pens, so a tampered
 /// file can't make the terminal answer queries into the new shell
-fn restorable_vt(saved: &str) -> String {
-    let mut out = String::with_capacity(saved.len());
-    let mut chars = saved.chars().peekable();
-    let mut params = String::new();
-    while let Some(c) = chars.next() {
+fn restorable_vt(saved: &str) -> std::borrow::Cow<'_, str> {
+    let mut chars = saved.char_indices().peekable();
+    let mut start = 0;
+    let mut out = String::new();
+    while let Some((at, c)) = chars.next() {
         match c {
             '\x1b' => match chars.next() {
-                Some('[') => {
-                    params.clear();
-                    params.extend(std::iter::from_fn(|| chars.next_if(|c| matches!(c, ' '..='?'))));
-                    let sgr = params.chars().all(|c| c.is_ascii_digit() || matches!(c, ';' | ':'));
-                    if chars.next() == Some('m') && sgr {
-                        out.push_str("\x1b[");
-                        out.push_str(&params);
-                        out.push('m');
+                Some((_, '[')) => {
+                    let mut sgr = true;
+                    while let Some((_, param)) = chars.next_if(|&(_, c)| matches!(c, ' '..='?')) {
+                        sgr &= param.is_ascii_digit() || matches!(param, ';' | ':');
+                    }
+                    if matches!(chars.next(), Some((_, 'm'))) && sgr {
+                        continue;
                     }
                 }
                 // osc, dcs, apc, pm and sos strings run to bel or st
-                Some(']' | 'P' | '_' | '^' | 'X') => {
-                    while let Some(c) = chars.next() {
+                Some((_, ']' | 'P' | '_' | '^' | 'X')) => {
+                    while let Some((_, c)) = chars.next() {
                         if matches!(c, '\x07' | '\x1b') {
-                            chars.next_if_eq(&'\\');
+                            chars.next_if(|&(_, c)| c == '\\');
                             break;
                         }
                     }
                 }
                 _ => {}
             },
-            '\r' | '\n' => out.push(c),
-            c if c.is_control() => {}
-            c => out.push(c),
+            '\r' | '\n' => continue,
+            c if !c.is_control() => continue,
+            _ => {}
         }
+        // Only invalid input needs a copy. Keep the validated runs on
+        // either side of the control and skip the entire rejected sequence.
+        out.push_str(&saved[start..at]);
+        start = chars.peek().map_or(saved.len(), |&(next, _)| next);
     }
-    out
+    if start == 0 {
+        std::borrow::Cow::Borrowed(saved)
+    } else {
+        out.push_str(&saved[start..]);
+        std::borrow::Cow::Owned(out)
+    }
 }
 
 /// play a saved buffer into a fresh pane ahead of its shell's first output,
 /// with a dim line marking where the old session ends
 fn restore_buffer(pane: &mut Pane, saved: &str) {
-    let mut bytes = restorable_vt(saved);
+    let bytes = restorable_vt(saved);
+    pane.parser.advance(&mut pane.term, bytes.as_bytes());
     if !bytes.is_empty() && !bytes.ends_with('\n') {
-        bytes.push_str("\r\n");
+        pane.parser.advance(&mut pane.term, b"\r\n");
     }
-    bytes.push_str("\x1b[0;2mrestored from the last session\x1b[0m\r\n");
+    pane.parser.advance(&mut pane.term, b"\x1b[0;2mrestored from the last session\x1b[0m\r\n");
     // conpty paints its own screen from the top row, so the restored lines
     // move up into history before the shell starts drawing
     #[cfg(windows)]
     {
-        bytes.push_str(&"\n".repeat(pane.term.grid.rows));
-        bytes.push_str("\x1b[H");
+        let rows = pane.term.grid.rows;
+        pane.parser.advance(&mut pane.term, &vec![b'\n'; rows]);
+        pane.parser.advance(&mut pane.term, b"\x1b[H");
     }
-    pane.parser.advance(&mut pane.term, bytes.as_bytes());
 }
 
 fn buffers_dir() -> Option<std::path::PathBuf> {
@@ -15954,6 +15970,16 @@ mod tests {
         assert_eq!(saved_buffer_tail(text, text.len() - 2), "next\r\n");
         assert_eq!(saved_buffer_tail(text, 3), "");
         assert_eq!(saved_buffer_tail(text, 0), "");
+    }
+
+    #[test]
+    fn restore_borrows_a_clean_buffer_but_cuts_every_rejected_span() {
+        let saved = "hello\r\n\x1b[0;38:2:1:2:3m界\x1b[m";
+        assert!(matches!(restorable_vt(saved), std::borrow::Cow::Borrowed(s) if s == saved));
+        let mixed = format!("\x07{saved}\x1b[6n\x1b[?25l🙂\x1b]title\x1b\\尾\x1b[1;");
+        assert_eq!(restorable_vt(&mixed), format!("{saved}🙂尾"));
+        assert_eq!(restorable_vt("\x1b[\x1b[6n"), "[6n");
+        assert_eq!(restorable_vt("\u{9b}\x1bPdiscard"), "");
     }
 
     #[test]
