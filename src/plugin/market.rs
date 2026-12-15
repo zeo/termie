@@ -727,6 +727,7 @@ pub fn install(entry: &Entry, plugins_dir: &Path, temp_dir: &Path) -> Result<Man
         let bytes = fetch_bytes(&entry.url, MAX_ARCHIVE_BYTES)
             .map_err(|e| format!("download failed: {e}"))?;
         std::fs::write(&archive, &bytes).map_err(|e| format!("write archive: {e}"))?;
+        drop(bytes); // the extractor reads the completed file, not the download buffer
 
         unpack_archive(&archive, &unpack)?;
         reject_symlinks(&unpack)?;
