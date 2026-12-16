@@ -300,8 +300,10 @@ impl GlyphAtlas {
         let content_px = (content_pt * scale).round().max(6.0);
         let content_lh = (content_px * line_height.clamp(0.8, 3.0)).round();
 
-        let mut buffer = Buffer::new(&mut font_system, Metrics::new(content_px, content_lh));
-        buffer.set_size(None, None);
+        // Buffer::new lays out an empty line with full shaping, and cosmic-text
+        // shapes an ellipsis for every line, so it would build harfrust lookup
+        // tables for the default face up front; every use here sets its own text
+        let buffer = Buffer::new_empty(Metrics::new(content_px, content_lh));
 
         let mut atlas = GlyphAtlas {
             font_system,
