@@ -1,4 +1,5 @@
 use crate::fxhash::FxHashMap;
+use std::cell::OnceCell;
 use std::collections::VecDeque;
 
 use crate::color::Color;
@@ -278,34 +279,93 @@ pub struct Line {
     // background with no links, clusters or attributes. Any mutable
     // access invalidates this hint; false never means the row has ink.
     blank: bool,
-    cells: Vec<Cell>,
     pub wrapped: bool,
+    // width of a row that has never been touched; its default cells are
+    // allocated on first access, so a fresh screen costs one row per line
+    // the shell actually writes
+    untouched_cols: u32,
+    cells: OnceCell<Vec<Cell>>,
 }
+
+const _: () = assert!(std::mem::size_of::<Line>() == 32);
 
 impl PartialEq for Line {
     fn eq(&self, other: &Self) -> bool {
-        self.wrapped == other.wrapped && self.cells == other.cells
+        self.wrapped == other.wrapped && self.cells() == other.cells()
     }
 }
 
 impl Line {
+    fn new(cells: Vec<Cell>, wrapped: bool) -> Self {
+        Line { blank: false, wrapped, untouched_cols: 0, cells: OnceCell::from(cells) }
+    }
+
+    #[inline]
+    fn cells(&self) -> &Vec<Cell> {
+        self.cells.get_or_init(|| vec![Cell::default(); self.untouched_cols as usize])
+    }
+
+    #[inline]
+    fn cells_mut(&mut self) -> &mut Vec<Cell> {
+        if self.untouched() {
+            self.allocate();
+        }
+        self.cells.get_mut().unwrap()
+    }
+
+    #[cold]
+    fn allocate(&mut self) {
+        self.cells = OnceCell::from(vec![Cell::default(); self.untouched_cols as usize]);
+    }
+
+    fn into_cells(mut self) -> Vec<Cell> {
+        std::mem::take(self.cells_mut())
+    }
+
+    fn untouched(&self) -> bool {
+        self.cells.get().is_none()
+    }
+
+    pub fn len(&self) -> usize {
+        self.cells.get().map_or(self.untouched_cols as usize, Vec::len)
+    }
+
+    /// widen or narrow to `cols`, padding with default cells
+    fn set_width(&mut self, cols: usize) {
+        if self.untouched() {
+            self.untouched_cols = cols as u32;
+        } else if self.len() != cols {
+            self.resize(cols, Cell::default());
+        }
+    }
+
     pub fn erased_bg(&self) -> Option<Color> {
-        if self.blank { self.cells.first().map(|c| c.bg) } else { None }
+        if !self.blank {
+            None
+        } else if self.untouched() {
+            (self.untouched_cols > 0).then(|| Cell::default().bg)
+        } else {
+            self.cells().first().map(|c| c.bg)
+        }
     }
 
     fn already_blank(&self, blank: &Cell) -> bool {
-        self.blank && self.cells.first() == Some(blank)
+        if self.untouched() {
+            return self.untouched_cols > 0 && *blank == Cell::default();
+        }
+        self.blank && self.cells().first() == Some(blank)
     }
 
     fn reset_blank(&mut self) {
+        self.wrapped = false;
+        self.blank = true;
+        let Some(cells) = self.cells.get_mut() else { return };
         // Group the 24-byte cells into wider stores on long rows.
-        let (pairs, tail) = self.cells.as_chunks_mut::<2>();
+        let (pairs, tail) = cells.as_chunks_mut::<2>();
         for pair in pairs {
             *pair = [Cell::default(); 2];
         }
         tail.fill(Cell::default());
-        self.wrapped = false;
-        self.blank = true;
     }
 
     fn last_text_col(&self) -> Option<usize> {
@@ -315,7 +375,7 @@ impl Line {
     /// cells before the trailing run of default cells
     fn used_len(&self) -> usize {
         // a known blank row in default colors has no text to keep
-        if self.blank && self.cells.first().is_none_or(Cell::is_default) {
+        if self.untouched() || (self.blank && self.cells().first().is_none_or(Cell::is_default)) {
             return 0;
         }
         self.iter().rposition(|c| !c.is_default()).map_or(0, |i| i + 1)
@@ -331,9 +391,14 @@ impl Line {
             return;
         }
         let used = self.used_len();
-        if used < self.cells.len() || self.cells.capacity() > used {
-            self.cells.truncate(used);
-            self.cells.shrink_to_fit();
+        if self.untouched() {
+            self.cells = OnceCell::from(Vec::new());
+            return;
+        }
+        let cells = self.cells_mut();
+        if used < cells.len() || cells.capacity() > used {
+            cells.truncate(used);
+            cells.shrink_to_fit();
         }
     }
 }
@@ -341,14 +406,14 @@ impl Line {
 impl std::ops::Deref for Line {
     type Target = Vec<Cell>;
     fn deref(&self) -> &Vec<Cell> {
-        &self.cells
+        self.cells()
     }
 }
 
 impl std::ops::DerefMut for Line {
     fn deref_mut(&mut self) -> &mut Vec<Cell> {
         self.blank = false;
-        &mut self.cells
+        self.cells_mut()
     }
 }
 
@@ -536,22 +601,23 @@ fn rewrap_rows(
             left -= n;
             src = &src[n..];
             if cells.len() == width {
-                out.push(Line { blank: false, cells: std::mem::take(&mut cells), wrapped: left > 0 });
+                out.push(Line::new(std::mem::take(&mut cells), left > 0));
             }
         }
     }
     debug_assert_eq!(left, 0);
     if !cells.is_empty() || len == 0 {
         cells.resize(width, Cell::default());
-        out.push(Line { blank: false, cells, wrapped: false });
+        out.push(Line::new(cells, false));
     }
 }
 
 fn blank_line(cols: usize) -> Line {
     Line {
         blank: true,
-        cells: vec![Cell::default(); cols],
         wrapped: false,
+        untouched_cols: cols as u32,
+        cells: OnceCell::new(),
     }
 }
 
@@ -560,7 +626,7 @@ fn blank_line(cols: usize) -> Line {
 /// use default cells regardless of the active pen.
 fn blank_rows(lines: &mut [Line], cols: usize) {
     for line in lines {
-        if line.len() == cols && line.capacity() == cols {
+        if line.len() == cols && (line.untouched() || line.capacity() == cols) {
             line.reset_blank();
         } else {
             *line = blank_line(cols);
@@ -1445,6 +1511,10 @@ impl Grid {
             self.lines.truncate(rows);
             let target = cols.checked_next_multiple_of(16).unwrap_or(cols);
             for line in &mut self.lines {
+                if line.untouched() {
+                    line.set_width(cols);
+                    continue;
+                }
                 if line.capacity() < cols && line.capacity() > target / 2 {
                     let extra = target - line.len();
                     line.reserve_exact(extra);
@@ -1525,9 +1595,7 @@ impl Grid {
         }
 
         for line in &mut self.lines {
-            if line.len() != cols {
-                line.resize(cols, Cell::default());
-            }
+            line.set_width(cols);
         }
 
         // keep custom stops where columns survive; new columns get the default cadence
@@ -1590,7 +1658,7 @@ impl Grid {
         // push real content into scrollback when the width shrinks
         let last_content = physical
             .iter()
-            .rposition(|l| l.iter().any(|c| *c != Cell::default()))
+            .rposition(|l| !l.untouched() && l.iter().any(|c| *c != Cell::default()))
             .unwrap_or(0);
         physical.truncate(last_content.max(cur_abs) + 1);
 
@@ -1644,6 +1712,13 @@ impl Grid {
             let keep = if found || i < physical.len() { keep.max(new_cols) } else { keep };
             if len > keep {
                 'trim: for line in physical[first..i].iter().rev() {
+                    if line.untouched() {
+                        len -= line.len().min(len - keep);
+                        if len == keep {
+                            break;
+                        }
+                        continue;
+                    }
                     for cell in line.iter().rev() {
                         if len == keep || *cell != Cell::default() {
                             break 'trim;
@@ -1681,17 +1756,22 @@ impl Grid {
             if count == 1 && segments == 1 && start >= evicted {
                 // Keep the old buffer for an unbroken row. Request the
                 // actual width, not geometric growth for every line.
-                let mut row = Line { blank: false, cells: source.next().unwrap().cells, wrapped: false };
-                row.truncate(len);
-                if np.len() < history {
-                    row.compact_history();
+                let source_row = source.next().unwrap();
+                if source_row.untouched() {
+                    np.push(if np.len() < history { Line::new(Vec::new(), false) } else { blank_line(new_cols) });
                 } else {
-                    let room = new_cols - row.len();
-                    row.reserve_exact(room);
-                    row.resize(new_cols, Cell::default());
-                    row.shrink_to_fit();
+                    let mut row = Line::new(source_row.into_cells(), false);
+                    row.truncate(len);
+                    if np.len() < history {
+                        row.compact_history();
+                    } else {
+                        let room = new_cols - row.len();
+                        row.reserve_exact(room);
+                        row.resize(new_cols, Cell::default());
+                        row.shrink_to_fit();
+                    }
+                    np.push(row);
                 }
-                np.push(row);
             } else {
                 let rows = source.by_ref().take(count);
                 if next_row <= evicted {
@@ -2092,25 +2172,28 @@ impl Grid {
         }
         let row = self.cursor.row;
         let col = self.cursor.col;
+        let cols = self.cols;
         let (fg, bg, attrs, link) = (self.cursor.fg, self.cursor.bg, self.cursor.attrs, self.cursor.link);
+        let space = Cell { c: ' ', fg, bg, attrs, link, cluster: 0 };
+        let line: &mut [Cell] = &mut self.lines[row];
         // reconcile a wide pair we're partially overwriting so no orphan lead or
         // continuation cell is left behind to render as a phantom gap
-        if col + 1 < self.cols && self.lines[row][col + 1].c == '\0' {
-            self.lines[row][col + 1] = Cell { c: ' ', fg, bg, attrs, link, cluster: 0 };
+        if col + 1 < cols && line[col + 1].c == '\0' {
+            line[col + 1] = space;
         }
-        if col > 0 && self.lines[row][col].c == '\0' {
-            self.lines[row][col - 1] = Cell { c: ' ', fg, bg, attrs, link, cluster: 0 };
+        if col > 0 && line[col].c == '\0' {
+            line[col - 1] = space;
         }
-        self.lines[row][col] = Cell { c, fg, bg, attrs, link, cluster: 0 };
-        if w == 2 && col + 1 < self.cols {
+        line[col] = Cell { c, ..space };
+        if w == 2 && col + 1 < cols {
             // claiming col+1 may take the lead of another wide pair: blank its continuation
-            if col + 2 < self.cols && self.lines[row][col + 2].c == '\0' {
-                self.lines[row][col + 2] = Cell { c: ' ', fg, bg, attrs, link, cluster: 0 };
+            if col + 2 < cols && line[col + 2].c == '\0' {
+                line[col + 2] = space;
             }
             // continuation cell marks the second half of a wide glyph
-            self.lines[row][col + 1] = Cell { c: '\0', fg, bg, attrs, link, cluster: 0 };
+            line[col + 1] = Cell { c: '\0', ..space };
         }
-        if col + w >= self.cols {
+        if col + w >= cols {
             self.cursor.col = self.cols - 1;
             self.cursor.wrap_pending = self.autowrap;
         } else {
@@ -2248,8 +2331,10 @@ impl Grid {
                 if used < line.len() {
                     // History gets an exact copy of the text. The full-width
                     // buffer stays on screen as the new blank row.
-                    let kept = Line { blank: false, cells: line[..used].to_vec(), wrapped: false };
-                    line.cells[..used].fill(Cell::default());
+                    let kept = Line::new(line.cells.get().map_or(Vec::new(), |c| c[..used].to_vec()), false);
+                    if let Some(cells) = line.cells.get_mut() {
+                        cells[..used].fill(Cell::default());
+                    }
                     // every cell is default again, as after reset_blank
                     line.blank = true;
                     drop(self.push_scrollback(kept));
@@ -2346,7 +2431,7 @@ impl Grid {
         let blank = self.blank_cell();
         let line = &mut self.lines[self.cursor.row];
         if !line.already_blank(&blank) {
-            line.cells[range.clone()].fill(blank);
+            line.cells_mut()[range.clone()].fill(blank);
             line.blank = range == (0..line.len());
         }
     }
@@ -2382,18 +2467,20 @@ impl Grid {
         let lines = &mut self.lines[rows];
         if self.cols <= 8 {
             for line in lines {
-                line.cells[..self.cols].fill(blank);
+                line.cells_mut()[..self.cols].fill(blank);
                 line.blank = self.cols == line.len();
             }
         } else if let Some((first, rest)) = lines.split_first_mut() {
             if !first.already_blank(&blank) {
-                first.cells[..self.cols].fill(blank);
+                first.cells_mut()[..self.cols].fill(blank);
                 first.blank = self.cols == first.len();
             }
-            let template = &first.cells[..self.cols];
+            // an untouched first row stays unallocated unless a later row needs its cells
+            let mut template = None;
             for line in rest {
                 if !line.already_blank(&blank) {
-                    line.cells[..self.cols].copy_from_slice(template);
+                    let template = *template.get_or_insert_with(|| &first.cells()[..self.cols]);
+                    line.cells_mut()[..self.cols].copy_from_slice(template);
                     line.blank = self.cols == line.len();
                 }
             }
@@ -2832,19 +2919,19 @@ mod tests {
         let mut g = Grid::new(4, 3);
         g.lines[1][0].c = 'x';
         g.lines[1].wrapped = true;
-        let allocation = g.lines[1].cells.as_ptr();
+        let allocation = g.lines[1].as_ptr();
         g.set_scroll_region(1, 2);
         g.scroll_up(1);
-        assert_eq!(g.lines[2].cells.as_ptr(), allocation);
+        assert_eq!(g.lines[2].as_ptr(), allocation);
         assert!(g.lines[2].iter().all(|cell| *cell == Cell::default()));
         assert!(!g.lines[2].wrapped);
         assert!(g.scrollback.is_empty());
 
-        let allocation = g.lines[2].cells.as_ptr();
+        let allocation = g.lines[2].as_ptr();
         g.lines[2][0].c = 'y';
         g.lines[2].wrapped = true;
         g.scroll_down(1);
-        assert_eq!(g.lines[1].cells.as_ptr(), allocation);
+        assert_eq!(g.lines[1].as_ptr(), allocation);
         assert!(g.lines[1].iter().all(|cell| *cell == Cell::default()));
         assert!(!g.lines[1].wrapped);
     }
@@ -2913,7 +3000,8 @@ mod tests {
         g.lines[1][159].c = 'b';
         g.scroll_up(1);
         g.resize(3, 161);
-        assert!(g.lines.iter().all(|l| l.capacity() == 176));
+        assert_eq!(g.lines[0].capacity(), 176);
+        assert!(g.lines[1..].iter().all(|l| l.untouched() && l.len() == 161));
         let first = g.lines[0].as_ptr();
         g.resize(3, 176);
         assert_eq!(g.lines[0].as_ptr(), first);
@@ -2921,6 +3009,33 @@ mod tests {
         assert!(g.lines[0][160..].iter().all(|c| *c == Cell::default()));
         assert_eq!(g.scrollback[0].len(), 160);
         assert_eq!(g.scrollback[0][159].c, 'a');
+    }
+
+    #[test]
+    fn untouched_rows_allocate_only_when_written() {
+        let allocated = |g: &Grid| g.lines.iter().filter(|l| !l.untouched()).count();
+        let mut g = Grid::new(4, 10);
+        assert_eq!(allocated(&g), 0);
+        g.put_char('a');
+        g.erase_in_display(0);
+        g.goto(2, 0);
+        g.insert_lines(1);
+        g.resize(6, 10);
+        g.resize(6, 8);
+        g.resize(6, 12);
+        g.erase_in_display(2);
+        g.scroll_up(2);
+        assert_eq!(allocated(&g), 1);
+        assert!(g.lines.iter().all(|l| l.len() == 12 && l.erased_bg().is_some()));
+        assert_eq!(g.scrollback.len(), 2);
+        assert!(g.scrollback.iter().all(|l| l.is_empty()));
+        assert!(g.lines[0].untouched());
+        assert!(g.lines[0].iter().all(|c| *c == Cell::default()));
+        assert_eq!((g.lines[0].len(), g.lines[0].capacity()), (12, 12));
+        g.goto(1, 5);
+        g.put_char('b');
+        assert_eq!(g.lines[1][5].c, 'b');
+        assert_eq!(allocated(&g), 3);
     }
 
     #[test]
@@ -2996,14 +3111,14 @@ mod tests {
         // evicts comes back as the new blank screen row.
         let mut g = Grid::new(2, 3);
         g.set_scrollback_limit(1);
-        let oldest = g.lines[0].cells.as_ptr();
+        let oldest = g.lines[0].as_ptr();
         for line in &mut g.lines {
             line.fill(Cell { c: 'x', ..Cell::default() });
         }
         g.scroll_up(1);
         g.lines[0].fill(Cell { c: 'y', ..Cell::default() });
         g.scroll_up(1);
-        assert_eq!(g.lines[1].cells.as_ptr(), oldest);
+        assert_eq!(g.lines[1].as_ptr(), oldest);
         assert!(g.lines[1].iter().all(|cell| *cell == Cell::default()));
         assert_eq!(g.scrollback.len(), 1);
         assert_eq!(g.scrollback[0][0].c, 'y');
@@ -3013,7 +3128,7 @@ mod tests {
     fn padded_rows_enter_history_compact_and_keep_their_screen_buffer() {
         let mut g = Grid::new(2, 8);
         g.set_scrollback_limit(2);
-        let buffers: Vec<_> = g.lines.iter().map(|l| l.cells.as_ptr()).collect();
+        let buffers: Vec<_> = g.lines.iter().map(|l| l.as_ptr()).collect();
         for text in ["ab", "", "cd"] {
             for c in text.chars() {
                 g.put_char(c);
@@ -3022,7 +3137,7 @@ mod tests {
             g.linefeed();
         }
         // only history copies text; the screen rows are the original two
-        let mut now: Vec<_> = g.lines.iter().map(|l| l.cells.as_ptr()).collect();
+        let mut now: Vec<_> = g.lines.iter().map(|l| l.as_ptr()).collect();
         now.sort();
         let mut before = buffers.clone();
         before.sort();
@@ -3208,7 +3323,7 @@ mod tests {
         for c in "a界e\u{301}\u{10EEEE}\u{305}12345".chars() {
             g.put_char(c);
         }
-        let original = g.lines[0].cells.clone();
+        let original = g.lines[0].to_vec();
         let capacity = g.lines[0].capacity();
         assert_eq!(original[2].c, '\0');
         assert_ne!(original[3].cluster, 0);
@@ -3237,7 +3352,7 @@ mod tests {
                     } else {
                         g.delete_chars(n);
                     }
-                    assert_eq!(g.lines[0].cells, expected);
+                    assert_eq!(*g.lines[0].cells(), expected);
                     assert_eq!(g.lines[0].capacity(), capacity);
                     assert_eq!((g.cursor.row, g.cursor.col), (0, col));
                 }
