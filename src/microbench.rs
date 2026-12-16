@@ -344,7 +344,7 @@ fn best_render(atlas: &mut GlyphAtlas, term: &Terminal, iters: u64) -> (std::tim
     let mut best = std::time::Duration::MAX;
     let mut n = 0;
     for _ in 0..TRIALS {
-        let (d, c) = crate::render::Renderer::bench_draw_grid(atlas, term, iters);
+        let (d, c) = crate::render::Renderer::bench_draw_grid(atlas, term, iters, true);
         best = best.min(d);
         n = c;
     }
@@ -467,10 +467,31 @@ fn mem_benches(filter: &Option<String>) {
             drop(term);
         }
     }
-    // the glyph atlas of a fresh window: ascii prewarm plus one drawn screen
-    // of plain, bold/italic and combining text
-    let label = "mem_atlas_first_screen";
+    // a window before any output: ascii prewarm plus the glyphs of a tab
+    // title and status line in the chrome and label fonts
+    let label = "mem_atlas_startup";
     if filter.as_ref().is_none_or(|f| label.contains(f.as_str())) {
+        let before = live_bytes();
+        let mut atlas = GlyphAtlas::new(16.0, 13.0, 2.0, None, 1.32);
+        atlas.prewarm_ascii();
+        for font in [FontId::Chrome, FontId::Small, FontId::Label, FontId::LabelSmall] {
+            for c in "termie pwsh ~/src 120x40 Settings".chars() {
+                black_box(atlas.get(GlyphKey { font, c, bold: false, italic: false }));
+            }
+        }
+        let mirror = atlas.data.capacity() + atlas.color_data.capacity();
+        println!(
+            "{label:<42} {:>12} {:>14}",
+            format!("mirror {}", mirror / 1024),
+            (live_bytes() - before) / 1024
+        );
+    }
+    // the glyph atlas of a fresh window: ascii prewarm plus one drawn screen
+    // of plain, bold/italic and combining text, with ligatures on and off
+    for (label, ligatures) in [("mem_atlas_first_screen", true), ("mem_atlas_first_screen_no_ligatures", false)] {
+        if filter.as_ref().is_some_and(|f| !label.contains(f.as_str())) {
+            continue;
+        }
         let before = live_bytes();
         let mut atlas = GlyphAtlas::new(16.0, 13.0, 2.0, None, 1.32);
         atlas.prewarm_ascii();
@@ -478,7 +499,7 @@ fn mem_benches(filter: &Option<String>) {
         let mut p = vte::Parser::new();
         p.advance(&mut term, &code[..code.len().min(6000)]);
         p.advance(&mut term, b"\x1b[1mbold \x1b[3mitalic\x1b[0m e\xcc\x81\xcc\xa3 a\xcc\x88 \xe2\x94\x80\xe2\x94\x82 \xc3\xa9\xc3\xa8\r\n");
-        black_box(crate::render::Renderer::bench_draw_grid(&mut atlas, &term, 1));
+        black_box(crate::render::Renderer::bench_draw_grid(&mut atlas, &term, 1, ligatures));
         drop(term);
         let mirror = atlas.data.capacity() + atlas.color_data.capacity();
         println!(
@@ -501,7 +522,7 @@ fn mem_benches(filter: &Option<String>) {
         }
         let mut term = Terminal::new(40, 120);
         vte::Parser::new().advance(&mut term, text.as_bytes());
-        black_box(crate::render::Renderer::bench_draw_grid(&mut atlas, &term, 1));
+        black_box(crate::render::Renderer::bench_draw_grid(&mut atlas, &term, 1, true));
         drop(term);
         let mirror = atlas.data.capacity() + atlas.color_data.capacity();
         println!(

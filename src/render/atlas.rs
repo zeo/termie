@@ -252,6 +252,28 @@ pub(super) const MIN_COLOR_ROWS: u32 = 32;
 // Room for prewarmed ASCII, window chrome and typical high-DPI prompts.
 pub(super) const MIN_MONO_ROWS: u32 = 128;
 
+/// a char whose glyph no opentype lookup changes when it is shaped alone:
+/// latin, greek, cyrillic, symbols, box drawing and private-use icons; these
+/// skip harfrust, so its per-face lookup tables load only for ligature runs,
+/// clusters and font features, while complex scripts, combining marks and
+/// default-ignorables keep full shaping
+fn shapes_alone(c: char) -> bool {
+    matches!(
+        c,
+        ' '..='\u{AC}'
+            | '\u{AE}'..='\u{2FF}'
+            | '\u{370}'..='\u{482}'
+            | '\u{48A}'..='\u{52F}'
+            | '\u{1E00}'..='\u{1FFF}'
+            | '\u{2010}'..='\u{2027}'
+            | '\u{2030}'..='\u{205E}'
+            | '\u{2070}'..='\u{20CF}'
+            | '\u{2100}'..='\u{2BFF}'
+            | '\u{E000}'..='\u{F8FF}'
+            | '\u{F0000}'..='\u{10FFFD}'
+    )
+}
+
 /// bold text shapes at least at 700; a heavier configured base keeps winning
 fn bolded(base: Weight) -> Weight {
     if base.0 >= Weight::BOLD.0 { base } else { Weight::BOLD }
@@ -600,8 +622,7 @@ impl GlyphAtlas {
         let mut s = [0u8; 4];
         for c in (' '..='~').chain(ADVANCE_EXTRA) {
             let Some(i) = advance_slot(c) else { continue };
-            self.buffer.set_text(c.encode_utf8(&mut s), &attrs, Shaping::Advanced, None);
-            self.buffer.shape_until_scroll(&mut self.font_system, false);
+            self.shape(c.encode_utf8(&mut s), &attrs, m.family, true);
             if let Some(g) = self.buffer.layout_runs().next().and_then(|run| run.glyphs.first()) {
                 table[i] = g.w;
             }
@@ -612,9 +633,7 @@ impl GlyphAtlas {
     fn measure(&mut self, mut m: FontMetrics) -> FontMetrics {
         self.buffer.set_metrics(Metrics::new(m.px, m.line_height));
         let attrs = Attrs::new().family(Family::Name(m.family)).weight(m.weight);
-        self.buffer
-            .set_text("Mgjpq0", &attrs, Shaping::Advanced, None);
-        self.buffer.shape_until_scroll(&mut self.font_system, false);
+        self.shape("Mgjpq0", &attrs, m.family, true);
         // metrics come from the first (only) layout run
         if let Some(run) = self.buffer.layout_runs().next() {
             m.ascent = run.line_y;
@@ -801,6 +820,40 @@ impl GlyphAtlas {
         })
     }
 
+    /// shape into the scratch buffer; `plain` text first tries basic shaping,
+    /// kept when `first_glyph_in` vouches for it
+    fn shape(&mut self, text: &str, attrs: &Attrs, family: &str, plain: bool) {
+        if plain {
+            self.buffer.set_text(text, attrs, Shaping::Basic, None);
+            self.buffer.shape_until_scroll(&mut self.font_system, false);
+            if self.first_glyph_in(family) {
+                return;
+            }
+        }
+        self.buffer.set_text(text, attrs, Shaping::Advanced, None);
+        self.buffer.shape_until_scroll(&mut self.font_system, false);
+    }
+
+    /// basic shaping found the first glyph in a static face of `family` itself
+    /// rather than in its one generic fallback, so full shaping would pick the
+    /// same glyph; a variable face may swap glyphs by axis position (rvrn)
+    fn first_glyph_in(&mut self, family: &str) -> bool {
+        let Some(glyph) = self.buffer.layout_runs().next().and_then(|run| run.glyphs.first()) else {
+            return false;
+        };
+        let (id, font, weight) = (glyph.glyph_id, glyph.font_id, glyph.font_weight);
+        id != 0
+            && self
+                .font_system
+                .db()
+                .face(font)
+                .is_some_and(|face| face.families.iter().any(|(name, _)| name.eq_ignore_ascii_case(family)))
+            && self
+                .font_system
+                .get_font(font, weight)
+                .is_some_and(|font| font.as_swash().variations().next().is_none())
+    }
+
     /// shape one char through `family` (plus system fallback) and pull its
     /// swash image as (w, h, left, top, is_color, pixels) — RGBA for color
     /// glyphs, coverage otherwise. the caller sets buffer metrics first;
@@ -820,8 +873,10 @@ impl GlyphAtlas {
         if content {
             attrs = attrs.font_features(self.features.clone());
         }
-        self.buffer.set_text(text, &attrs, Shaping::Advanced, None);
-        self.buffer.shape_until_scroll(&mut self.font_system, false);
+        let mut chars = text.chars();
+        let plain = matches!((chars.next(), chars.next()), (Some(c), None) if shapes_alone(c))
+            && (!content || self.features.features.is_empty());
+        self.shape(text, &attrs, family, plain);
         // the glyph's cache key comes from the first run's first glyph
         let glyph = self
             .buffer
@@ -1605,6 +1660,48 @@ mod tests {
         let wide = DirtyRect { x0: 1, y0: 1, x1: 15, y1: 3 };
         let (r, range) = DirtyRect::source(Some(wide), 16, 4, 1).unwrap();
         assert_eq!((r.x0, r.x1, range), (0, 16, 16..48));
+    }
+
+    // lone glyphs skip harfrust; the bundled fonts must come out with the
+    // same glyph, face and placement as full shaping, and the metrics too
+    #[test]
+    fn basic_shaping_matches_full_shaping_for_lone_glyphs() {
+        let mut a = GlyphAtlas::new(16.0, 13.0, 2.0, None, 1.32);
+        let first = |a: &mut GlyphAtlas, text: &str, attrs: &Attrs, shaping: Shaping| {
+            a.buffer.set_text(text, attrs, shaping, None);
+            a.buffer.shape_until_scroll(&mut a.font_system, false);
+            let run = a.buffer.layout_runs().next().unwrap();
+            let glyph = run.glyphs.first().unwrap();
+            (run.glyphs.len(), run.line_y, glyph.physical((0.0, 0.0), 1.0).cache_key, glyph.w)
+        };
+        let ranges = [0x20u32..0x250, 0x370..0x530, 0x1e00..0x1f00, 0x2010..0x2400, 0x2500..0x2800, 0xe0a0..0xe0d8, 0xf000..0xf400];
+        let mut checked = 0;
+        for font in [FontId::Content, FontId::Label] {
+            let m = a.metrics(font);
+            a.buffer.set_metrics(Metrics::new(m.px, m.line_height));
+            for (weight, italic) in [(m.weight, false), (m.bold, false), (m.weight, true), (m.bold, true)] {
+                let mut attrs = Attrs::new().family(Family::Name(m.family)).weight(weight);
+                if italic {
+                    attrs = attrs.style(Style::Italic);
+                }
+                let basic = first(&mut a, "Mgjpq0", &attrs, Shaping::Basic);
+                let full = first(&mut a, "Mgjpq0", &attrs, Shaping::Advanced);
+                assert_eq!((basic.1, basic.2, basic.3.round()), (full.1, full.2, full.3.round()));
+                let mut s = [0u8; 4];
+                for c in ranges.iter().cloned().flatten().filter_map(char::from_u32).filter(|&c| shapes_alone(c)) {
+                    let text = c.encode_utf8(&mut s);
+                    let basic = first(&mut a, text, &attrs, Shaping::Basic);
+                    if !a.first_glyph_in(m.family) {
+                        continue;
+                    }
+                    let full = first(&mut a, text, &attrs, Shaping::Advanced);
+                    assert_eq!((basic.0, basic.2), (full.0, full.2), "{font:?} {weight:?} italic {italic} U+{:04X}", c as u32);
+                    assert!((basic.3 - full.3).abs() < 1e-3, "U+{:04X} advance", c as u32);
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 10_000, "{checked}");
     }
 
     #[test]

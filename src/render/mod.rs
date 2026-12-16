@@ -7340,13 +7340,14 @@ impl Renderer {
         atlas: &mut GlyphAtlas,
         term: &Terminal,
         iters: u64,
+        ligatures: bool,
     ) -> (std::time::Duration, usize) {
         let palette = Palette::from_theme(ThemeId::Instrument);
         let mut out: Vec<Instance> = Vec::new();
         let run = |atlas: &mut GlyphAtlas, out: &mut Vec<Instance>| {
             out.clear();
             Self::draw_grid(
-                atlas, &palette, out, term, 0.0, 0.0, true, 1.0, 1.0, 2.0, CursorShape::Block, None, None, &[], true, 1.0, true,
+                atlas, &palette, out, term, 0.0, 0.0, true, 1.0, 1.0, 2.0, CursorShape::Block, None, None, &[], true, 1.0, ligatures,
             );
         };
         for _ in 0..(iters / 8).max(1) {
