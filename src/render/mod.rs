@@ -1224,6 +1224,19 @@ enum AtlasRows {
     Color(u32),
 }
 
+/// starting size of the gpu instance buffer; an idle window (chrome plus a
+/// prompt) draws well under this, and a full screen grows it on demand
+const MIN_INSTANCES: u64 = 1024;
+
+fn instance_buffer(device: &wgpu::Device, capacity: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("instances"),
+        size: capacity * std::mem::size_of::<Instance>() as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
 fn atlas_texture(device: &wgpu::Device, dim: u32, rows: AtlasRows) -> wgpu::Texture {
     let (label, format, height) = match rows {
         AtlasRows::Color(height) => ("color-glyph-atlas", wgpu::TextureFormat::Rgba8UnormSrgb, height),
@@ -1451,13 +1464,8 @@ fn build_gpu_resources(
     let atlas_bgl = build_atlas_bgl(device);
     let pipeline = build_cell_pipeline(device, &uniform_bgl, &atlas_bgl, format);
 
-    let instance_capacity = 8192u64;
-    let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("instances"),
-        size: instance_capacity * std::mem::size_of::<Instance>() as u64,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+    let instance_capacity = MIN_INSTANCES;
+    let instance_buffer = instance_buffer(device, instance_capacity);
 
     GpuResources {
         uniform_buffer,
@@ -1899,6 +1907,15 @@ impl Renderer {
         self.rows = rows;
     }
 
+    /// grow the gpu instance buffer to the next power of two that holds
+    /// `needed`, so it tracks what frames draw instead of the grid's cell count
+    fn reserve_instances(&mut self, needed: u64) {
+        if needed > self.instance_capacity {
+            self.instance_capacity = needed.next_power_of_two();
+            self.instance_buffer = instance_buffer(&self.device, self.instance_capacity);
+        }
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) -> (usize, usize) {
         if width == 0 || height == 0 {
             return (self.cols, self.rows);
@@ -1909,18 +1926,6 @@ impl Renderer {
             surface.configure(&self.device, &self.config);
         }
         self.recompute_grid_size();
-        // grow the GPU instance buffer eagerly here (off the render hot path) so
-        // the first paint after a resize never reallocates mid-frame
-        let needed = (self.cols * self.rows) as u64 + 1024;
-        if needed > self.instance_capacity {
-            self.instance_capacity = needed.next_power_of_two();
-            self.instance_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("instances"),
-                size: self.instance_capacity * std::mem::size_of::<Instance>() as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-        }
         (self.cols, self.rows)
     }
 
@@ -4530,7 +4535,6 @@ impl Renderer {
         // so a steady-state paint does no heap allocation for the instance list
         let mut out: Vec<Instance> = std::mem::take(&mut self.scratch);
         out.clear();
-        out.reserve(self.cols * self.rows + 256);
 
         // subtle per-theme vertical wash behind everything (bg to bg2)
         Self::push_grad(&mut out, (0.0, 0.0, w, h), 0.0, (0.0, 0.0), self.palette.bg, 1.0, self.palette.bg2, 1.0);
@@ -6889,16 +6893,7 @@ impl Renderer {
         let instances = self.build(panes, focused, maximized, bare);
         self.upload_atlas();
 
-        let needed = instances.len() as u64;
-        if needed > self.instance_capacity {
-            self.instance_capacity = (needed * 2).next_power_of_two();
-            self.instance_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("instances"),
-                size: self.instance_capacity * std::mem::size_of::<Instance>() as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-        }
+        self.reserve_instances(instances.len() as u64);
         if !instances.is_empty() {
             self.queue
                 .write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&instances));
@@ -7137,16 +7132,7 @@ impl Renderer {
         let instances = self.build(panes, focused, maximized, bare);
         self.upload_atlas();
 
-        let needed = instances.len() as u64;
-        if needed > self.instance_capacity {
-            self.instance_capacity = (needed * 2).next_power_of_two();
-            self.instance_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("instances"),
-                size: self.instance_capacity * std::mem::size_of::<Instance>() as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-        }
+        self.reserve_instances(instances.len() as u64);
         if !instances.is_empty() {
             self.queue
                 .write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&instances));
