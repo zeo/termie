@@ -291,6 +291,21 @@ fn atlas_benches(filter: &Option<String>) {
     bench("atlas_get_cluster_hit", filter, None, 2_000_000, || {
         black_box(atlas.get_cluster(black_box("e\u{0301}"), false, false));
     });
+
+    // a new ligature run in every frame, the worst case for releasing the
+    // run font system after each frame: it is rebuilt for every run
+    let liga = b"=<>!&|+-*/~:;?#_^.%$@";
+    let mut run = String::new();
+    let mut i = 0usize;
+    bench("atlas_get_run_miss", filter, None, 1_000, || {
+        run.clear();
+        for k in [i, i / liga.len(), i / (liga.len() * liga.len())] {
+            run.push(liga[k % liga.len()] as char);
+        }
+        i += 1;
+        black_box(atlas.get_run(&run, false, false));
+        atlas.release_run_fonts();
+    });
 }
 
 /// a Terminal with EVERY cell filled (worst-case render = rows*cols glyphs, like
@@ -346,6 +361,29 @@ fn render_benches(filter: &Option<String>) {
     let t_comb = filled_terminal(50, 200, 2);
     let (d, n) = best_render(&mut atlas, &t_comb, 4000);
     report_render("draw_grid_combining_fullscreen", filter, d, 4000, n);
+
+    // a source file scrolling past at one frame per 4 KiB read, from a fresh
+    // atlas, so each frame shapes the ligature runs it has not seen before
+    let name = "draw_grid_stream_source_per_frame";
+    if filter.as_ref().is_none_or(|f| name.contains(f.as_str())) {
+        let code = as_pty(include_str!("grid.rs"));
+        let mut best = std::time::Duration::MAX;
+        let mut frames = 0;
+        for _ in 0..TRIALS {
+            let mut atlas = GlyphAtlas::new(16.0, 13.0, 2.0, None, 1.32);
+            atlas.prewarm_ascii();
+            let mut term = Terminal::new(40, 120);
+            let mut parser = vte::Parser::new();
+            let t0 = Instant::now();
+            for chunk in code.chunks(4096) {
+                parser.advance(&mut term, chunk);
+                black_box(crate::render::Renderer::bench_draw_grid(&mut atlas, &term, 1, true));
+            }
+            best = best.min(t0.elapsed());
+            frames = code.len().div_ceil(4096);
+        }
+        report_render(name, filter, best, frames as u64, 0);
+    }
 }
 
 /// best-of-TRIALS draw_grid timing (filters noise like bench() does)
@@ -535,6 +573,19 @@ fn mem_benches(filter: &Option<String>) {
             format!("mirror {}", mirror / 1024),
             (live_bytes() - before) / 1024
         );
+    }
+    // a window idle at a plain shell prompt and a listing; its `:~$`, `-`
+    // and `../` runs are the only text shaped with ligature lookups
+    let label = "mem_atlas_prompt";
+    if filter.as_ref().is_none_or(|f| label.contains(f.as_str())) {
+        let before = live_bytes();
+        let mut atlas = GlyphAtlas::new(16.0, 13.0, 2.0, None, 1.32);
+        atlas.prewarm_ascii();
+        let mut term = Terminal::new(40, 120);
+        vte::Parser::new().advance(&mut term, b"user@host:~$ ls -la ../src\r\n-rw-r--r-- 1 user user 4096 main.rs\r\nuser@host:~$ ");
+        black_box(crate::render::Renderer::bench_draw_grid(&mut atlas, &term, 1, true));
+        drop(term);
+        println!("{label:<42} {:>12} {:>14}", "", (live_bytes() - before) / 1024);
     }
     // a prompt theme and tools that use many distinct glyphs: Greek,
     // Cyrillic, box drawing and Nerd Font icons from the bundled font

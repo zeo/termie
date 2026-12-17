@@ -4658,6 +4658,7 @@ impl Renderer {
                     }
                 }
             }
+            atlas.release_run_fonts();
         }
 
         // panes meet on one shared hairline, and focus reads as the other
@@ -7327,6 +7328,7 @@ impl Renderer {
             Self::draw_grid(
                 atlas, &palette, out, term, 0.0, 0.0, true, 1.0, 1.0, 2.0, CursorShape::Block, None, None, &[], true, 1.0, ligatures,
             );
+            atlas.release_run_fonts();
         };
         for _ in 0..(iters / 8).max(1) {
             run(atlas, &mut out);

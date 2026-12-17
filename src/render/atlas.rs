@@ -244,6 +244,11 @@ pub struct GlyphAtlas {
     /// an image miss already forced a repack this frame; further image misses
     /// wait for the next frame instead of ping-ponging full repacks per cell
     image_repacked_this_frame: bool,
+    /// a font system holding only the content family, shaping ligature runs;
+    /// harfrust builds every gsub/gpos lookup of a face on its first full
+    /// shape and keeps them as long as the face is cached, so runs shape here
+    /// and the renderer drops it after each frame's grids
+    run_fonts: Option<FontSystem>,
 }
 
 const PAD: u32 = 1;
@@ -346,6 +351,7 @@ impl GlyphAtlas {
             cluster_key: String::new(),
             image_cache: FxHashMap::default(),
             image_repacked_this_frame: false,
+            run_fonts: None,
         };
 
         atlas.measure_all();
@@ -356,6 +362,12 @@ impl GlyphAtlas {
     /// at the top of every frame build
     pub fn begin_frame(&mut self) {
         self.image_repacked_this_frame = false;
+    }
+
+    /// free the ligature-run font system and the lookup tables it built; the
+    /// next uncached run builds a fresh one
+    pub fn release_run_fonts(&mut self) {
+        self.run_fonts = None;
     }
 
     pub fn metrics(&self, font: FontId) -> FontMetrics {
@@ -592,6 +604,7 @@ impl GlyphAtlas {
         self.icon_cache.clear();
         self.cluster_cache.clear();
         self.image_cache.clear();
+        self.run_fonts = None;
         self.mono_shelf = Shelf::new();
         self.color_shelf = Shelf::new();
         self.dirty = true;
@@ -1010,13 +1023,19 @@ impl GlyphAtlas {
         if italic {
             attrs = attrs.style(Style::Italic);
         }
+        let fonts = self.run_fonts.get_or_insert_with(|| run_font_system(&self.font_system, m.family));
         self.buffer.set_metrics(Metrics::new(m.px, m.line_height));
         self.buffer.set_text(text, &attrs, Shaping::Advanced, None);
-        self.buffer.shape_until_scroll(&mut self.font_system, false);
+        self.buffer.shape_until_scroll(fonts, false);
 
         let mut keys: Vec<(i32, _)> = Vec::new();
         if let Some(run) = self.buffer.layout_runs().next() {
             for g in run.glyphs.iter() {
+                // the run font system has no fallback faces; a char the
+                // family lacks takes the per-cell path, which has them
+                if g.glyph_id == 0 {
+                    return RasterOutcome::Empty;
+                }
                 let p = g.physical((0.0, 0.0), 1.0);
                 keys.push(((g.start as u32 * cell_w) as i32, p.cache_key));
             }
@@ -1029,7 +1048,7 @@ impl GlyphAtlas {
         let mut any = false;
         for (pen_x, ck) in keys {
             let extracted = {
-                let Some(img) = self.swash.get_image_uncached(&mut self.font_system, ck) else {
+                let Some(img) = self.swash.get_image_uncached(fonts, ck) else {
                     continue;
                 };
                 if matches!(img.content, SwashContent::Color) {
@@ -1529,6 +1548,15 @@ fn sized_metrics(pt: f32, scale: f32, family: &'static str, sans: bool) -> FontM
         weight: Weight::NORMAL,
         bold: if sans { Weight::MEDIUM } else { Weight::BOLD },
     }
+}
+
+/// a font system with only the faces of `family`, sharing their data with `fs`
+fn run_font_system(fs: &FontSystem, family: &str) -> FontSystem {
+    let mut db = cosmic_text::fontdb::Database::new();
+    for face in fs.db().faces().filter(|f| f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(family))) {
+        db.push_face_info(face.clone());
+    }
+    FontSystem::new_with_locale_and_db(fs.locale().to_string(), db)
 }
 
 /// true if a font family with this name is present in the db (case-insensitive)
@@ -2033,6 +2061,43 @@ mod tests {
         assert_eq!(atlas.get_run("==>", false, false), Some(first));
         let bold = atlas.get_run("==>", true, false).expect("bold strip");
         assert_ne!(bold, first);
+    }
+
+    // the run font system holds only the content family, so a run must come
+    // out with the glyphs, faces and placements the full font system shapes
+    #[test]
+    fn run_font_system_shapes_runs_like_the_full_font_system() {
+        let mut a = GlyphAtlas::new(16.0, 13.0, 2.0, None, 1.32);
+        let m = a.metrics(FontId::Content);
+        let mut run_fonts = run_font_system(&a.font_system, m.family);
+        let shape = |buffer: &mut Buffer, fonts: &mut FontSystem, text: &str, attrs: &Attrs| {
+            buffer.set_text(text, attrs, Shaping::Advanced, None);
+            buffer.shape_until_scroll(fonts, false);
+            let run = buffer.layout_runs().next().unwrap();
+            run.glyphs
+                .iter()
+                .map(|g| {
+                    let face = fonts.db().face(g.font_id).unwrap();
+                    (g.glyph_id, g.start, g.x, g.w, g.font_weight, face.post_script_name.clone())
+                })
+                .collect::<Vec<_>>()
+        };
+        a.buffer.set_metrics(Metrics::new(m.px, m.line_height));
+        for (bold, italic) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut attrs = Attrs::new().family(Family::Name(m.family)).weight(if bold { m.bold } else { m.weight });
+            if italic {
+                attrs = attrs.style(Style::Italic);
+            }
+            for text in ["==>", "!=", "->", "::", ":~$", "<=>", "/*", "--", "../", "||", "===", "<!--"] {
+                let full = shape(&mut a.buffer, &mut a.font_system, text, &attrs);
+                assert_eq!(full, shape(&mut a.buffer, &mut run_fonts, text, &attrs), "{text} bold={bold} italic={italic}");
+            }
+        }
+        let strip = a.get_run("==>", false, false);
+        assert!(strip.is_some() && a.run_fonts.is_some());
+        a.release_run_fonts();
+        assert!(a.run_fonts.is_none());
+        assert_eq!(a.get_run("==>", false, false), strip);
     }
 
     // a cluster cache hit returns the same glyph the first (rasterizing) call did
