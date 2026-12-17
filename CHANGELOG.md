@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.6.1 - 2026-12-17
+
+### Memory and speed
+- Screen and scrollback rows are allocated on first write and keep only their text, so blank rows and padding no longer cost memory.
+- The glyph atlas is allocated on demand, grows by the rows it uses, uploads only changed rectangles, and keeps no second CPU copy of rasterized glyphs.
+- Fallback font and ligature lookup tables are dropped after each frame, and ordinary prompts stay on the bundled fonts, with fallback lookups moved off the UI thread.
+- Find, Hints, link hover, word navigation, command output and scrollback export leave untouched blank rows lazy instead of building them.
+- Reflow, resizes and line edits move rows in place and bound their allocations; lowering or clearing scrollback hands memory back.
+- Terminal images (SIXEL, Kitty, PNG) decode and grow in place, and identical previews share one copy.
+- Minimized windows and static tab badges no longer schedule redraws.
+- A new setting lets memory-sensitive users turn off the spare shell kept ready for new tabs.
+
+### Fixes
+- Regex shorthands such as `\d` work inside Find character classes.
+- Session saves truncate on a UTF-8 boundary.
+- The accessibility tree leaves out the terminal node when no tabs are open.
+
 ## 0.6.0 - 2026-11-12
 
 ### Interface
