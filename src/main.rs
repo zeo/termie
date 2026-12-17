@@ -1876,63 +1876,77 @@ fn focus_identity_after_tab_close(
     Some((new_active, remaining[new_active]))
 }
 
+type KeyBinding = (ModifiersState, Key, PaletteAction);
+type KeyBindings = Cow<'static, [KeyBinding]>;
+
 /// the built-in keybindings, seeded before any user overrides. matching at the
 /// gate is exact-modifier (Ctrl+Alt+X is a different chord than Ctrl+X), so the
 /// shift-produced symbols '+' and '_' are seeded with Ctrl+Shift, the modifiers
 /// that physically accompany them. Ctrl+Shift+P (pane mode toggle) and
 /// Esc/Ctrl+, settings-close are intentionally absent — they stay as dedicated
 /// state-aware handlers in handle_shortcut (and are not rebindable)
-fn default_keybindings() -> Vec<(ModifiersState, Key, PaletteAction)> {
+static DEFAULT_KEYBINDINGS: &[KeyBinding] = {
     use PaletteAction as A;
-    let ctrl = ModifiersState::CONTROL;
-    let cs = ModifiersState::CONTROL | ModifiersState::SHIFT;
-    let chr = |s: &str| Key::Character(s.into());
-    let mut v = vec![
-        (ctrl, chr(","), A::ToggleSettings),
-        (ctrl, chr("="), A::FontInc),
-        (cs, chr("+"), A::FontInc),
-        (ctrl, chr("-"), A::FontDec),
-        (cs, chr("_"), A::FontDec),
-        (ctrl, chr("0"), A::FontReset),
-        (ctrl, Key::Named(NamedKey::Tab), A::NextTab),
-        (cs, Key::Named(NamedKey::Tab), A::PrevTab),
-        (cs, chr("b"), A::ToggleBroadcast),
-        (cs, chr("f"), A::OpenFind),
-        (ctrl, Key::Named(NamedKey::ArrowUp), A::JumpPromptPrev),
-        (ctrl, Key::Named(NamedKey::ArrowDown), A::JumpPromptNext),
-        (ctrl, chr("p"), A::OpenPalette),
-        (ctrl, chr("t"), A::NewTab),
-        (cs, chr("t"), A::ReopenTab),
-        (cs, chr("n"), A::NewWindow),
-        (cs, chr("d"), A::DuplicateTab),
-        (cs, chr("c"), A::Copy),
-        (cs, chr("v"), A::Paste),
+    const CTRL: ModifiersState = ModifiersState::CONTROL;
+    const CTRL_SHIFT: ModifiersState = CTRL.union(ModifiersState::SHIFT);
+    const fn chr(s: &str) -> Key {
+        Key::Character(winit::keyboard::SmolStr::new_inline(s))
+    }
+    &[
+        (CTRL, chr(","), A::ToggleSettings),
+        (CTRL, chr("="), A::FontInc),
+        (CTRL_SHIFT, chr("+"), A::FontInc),
+        (CTRL, chr("-"), A::FontDec),
+        (CTRL_SHIFT, chr("_"), A::FontDec),
+        (CTRL, chr("0"), A::FontReset),
+        (CTRL, Key::Named(NamedKey::Tab), A::NextTab),
+        (CTRL_SHIFT, Key::Named(NamedKey::Tab), A::PrevTab),
+        (CTRL_SHIFT, chr("b"), A::ToggleBroadcast),
+        (CTRL_SHIFT, chr("f"), A::OpenFind),
+        (CTRL, Key::Named(NamedKey::ArrowUp), A::JumpPromptPrev),
+        (CTRL, Key::Named(NamedKey::ArrowDown), A::JumpPromptNext),
+        (CTRL, chr("p"), A::OpenPalette),
+        (CTRL, chr("t"), A::NewTab),
+        (CTRL_SHIFT, chr("t"), A::ReopenTab),
+        (CTRL_SHIFT, chr("n"), A::NewWindow),
+        (CTRL_SHIFT, chr("d"), A::DuplicateTab),
+        (CTRL_SHIFT, chr("c"), A::Copy),
+        (CTRL_SHIFT, chr("v"), A::Paste),
         // the classic conhost chords, kept by windows terminal too
-        (ctrl, Key::Named(NamedKey::Insert), A::Copy),
+        (CTRL, Key::Named(NamedKey::Insert), A::Copy),
         (ModifiersState::SHIFT, Key::Named(NamedKey::Insert), A::Paste),
         // keyboard scrollback nav (conhost/WT convention)
         (ModifiersState::SHIFT, Key::Named(NamedKey::PageUp), A::ScrollPageUp),
         (ModifiersState::SHIFT, Key::Named(NamedKey::PageDown), A::ScrollPageDown),
-        (cs, Key::Named(NamedKey::Home), A::ScrollTop),
-        (cs, Key::Named(NamedKey::End), A::ScrollBottom),
+        (CTRL_SHIFT, Key::Named(NamedKey::Home), A::ScrollTop),
+        (CTRL_SHIFT, Key::Named(NamedKey::End), A::ScrollBottom),
         // tab reorder (the VS Code / Konsole chords)
-        (cs, Key::Named(NamedKey::PageUp), A::MoveTabLeft),
-        (cs, Key::Named(NamedKey::PageDown), A::MoveTabRight),
+        (CTRL_SHIFT, Key::Named(NamedKey::PageUp), A::MoveTabLeft),
+        (CTRL_SHIFT, Key::Named(NamedKey::PageDown), A::MoveTabRight),
         (ModifiersState::empty(), Key::Named(NamedKey::F11), A::ToggleFullscreen),
-        (cs, chr("w"), A::CloseFocusedPane),
-        (cs, chr("e"), A::SplitV),
-        (cs, chr("o"), A::SplitH),
+        (CTRL_SHIFT, chr("w"), A::CloseFocusedPane),
+        (CTRL_SHIFT, chr("e"), A::SplitV),
+        (CTRL_SHIFT, chr("o"), A::SplitH),
         // keyboard selection, the windows terminal chord
-        (cs, chr("m"), A::MarkMode),
-        (cs, chr("h"), A::Hints),
-        (cs, chr("a"), A::SelectAll),
+        (CTRL_SHIFT, chr("m"), A::MarkMode),
+        (CTRL_SHIFT, chr("h"), A::Hints),
+        (CTRL_SHIFT, chr("a"), A::SelectAll),
         // cockpit: hop to the pane that needs eyes
-        (ctrl | ModifiersState::ALT, chr("a"), A::JumpAttention),
-    ];
-    for n in 1u8..=9 {
-        v.push((ctrl, chr(&n.to_string()), A::SelectTab((n - 1) as usize)));
-    }
-    v
+        (CTRL.union(ModifiersState::ALT), chr("a"), A::JumpAttention),
+        (CTRL, chr("1"), A::SelectTab(0)),
+        (CTRL, chr("2"), A::SelectTab(1)),
+        (CTRL, chr("3"), A::SelectTab(2)),
+        (CTRL, chr("4"), A::SelectTab(3)),
+        (CTRL, chr("5"), A::SelectTab(4)),
+        (CTRL, chr("6"), A::SelectTab(5)),
+        (CTRL, chr("7"), A::SelectTab(6)),
+        (CTRL, chr("8"), A::SelectTab(7)),
+        (CTRL, chr("9"), A::SelectTab(8)),
+    ]
+};
+
+fn default_keybindings() -> KeyBindings {
+    Cow::Borrowed(DEFAULT_KEYBINDINGS)
 }
 
 /// jump-list tasks: a plain new window plus one per shell and custom profile.
@@ -2042,7 +2056,7 @@ fn unescape_send_input(s: &str) -> String {
 /// `combo=send <text>` interns its payload in `sends`
 fn apply_keybindings_conf(
     text: &str,
-    out: &mut Vec<(ModifiersState, Key, PaletteAction)>,
+    out: &mut KeyBindings,
     sends: &mut Vec<String>,
 ) -> usize {
     let mut ignored = 0;
@@ -2062,6 +2076,15 @@ fn apply_keybindings_conf(
             continue;
         };
         let action = action.trim();
+        // A parsed chord materializes the editable table, even when its
+        // action is invalid: stock behavior removes its previous binding.
+        if let Cow::Borrowed(defaults) = out {
+            // Match the old editable table's headroom for custom additions.
+            let mut bindings = Vec::with_capacity(70);
+            bindings.extend_from_slice(defaults);
+            *out = Cow::Owned(bindings);
+        }
+        let out = out.to_mut();
         // a user line replaces any default (or earlier line) for the same combo
         out.retain(|(m, k, _)| !(*m == mods && key_matches(&key, k)));
         if action.eq_ignore_ascii_case("none") || action.eq_ignore_ascii_case("unbind") {
@@ -2093,7 +2116,7 @@ fn apply_keybindings_conf(
 /// load keybindings (built-in defaults + user overrides from
 /// %APPDATA%\termie\keybindings.conf) with the interned `send` payloads and
 /// the count of ignored config lines
-fn load_keybindings() -> (Vec<(ModifiersState, Key, PaletteAction)>, Vec<String>, usize) {
+fn load_keybindings() -> (KeyBindings, Vec<String>, usize) {
     let mut out = default_keybindings();
     let mut sends = Vec::new();
     let Some(dir) = app_dir() else {
@@ -2128,10 +2151,10 @@ fn keybindings_template() -> String {
          # uncomment and edit to change it.\n\n",
     );
     let mut shown: Vec<PaletteAction> = Vec::new();
-    for (m, k, a) in default_keybindings() {
-        if let (Some(combo), Some(label)) = (combo_label(&m, &k), action_label(a)) {
+    for (m, k, a) in default_keybindings().iter() {
+        if let (Some(combo), Some(label)) = (combo_label(m, k), action_label(*a)) {
             let _ = writeln!(out, "# {combo} = {label}");
-            shown.push(a);
+            shown.push(*a);
         }
     }
     out.push_str("\n# no default chord (add a combo before the =):\n");
@@ -4641,9 +4664,8 @@ struct App {
     find_follow_hold: bool,
     last_title: String,
     config: Config,
-    /// user keybindings (combo -> palette action) loaded from disk; checked
-    /// before the built-in shortcuts, empty when there is no config file
-    keybindings: Vec<(ModifiersState, Key, PaletteAction)>,
+    /// built-in bindings, borrowed until a user keybinding overrides the table
+    keybindings: KeyBindings,
     /// payloads of `send <text>` bindings; SendInput actions index here
     send_inputs: Vec<String>,
     /// the settings keybinding row waiting for its new chord
@@ -6929,7 +6951,7 @@ impl App {
                 // Both the painter and accessibility expose just this window.
                 // Keep absolute indices, but only format shortcuts they can show.
                 let visible = render::palette_window(selected, choices.len());
-                let defaults = if choices.is_empty() { Vec::new() } else { default_keybindings() };
+                let defaults = default_keybindings();
                 let (items, hints) = choices
                     .into_iter()
                     .enumerate()
@@ -15629,6 +15651,20 @@ mod tests {
     }
 
     #[test]
+    fn keybindings_borrow_defaults_until_a_chord_is_edited() {
+        let mut table = default_keybindings();
+        let mut sends = Vec::new();
+        assert_eq!(apply_keybindings_conf(&keybindings_template(), &mut table, &mut sends), 0);
+        assert!(matches!(table, Cow::Borrowed(_)));
+        assert_eq!(apply_keybindings_conf("no equals\nctrl+notakey=copy", &mut table, &mut sends), 2);
+        assert!(matches!(table, Cow::Borrowed(_)));
+        assert_eq!(apply_keybindings_conf("ctrl+t=none", &mut table, &mut sends), 0);
+        assert!(matches!(table, Cow::Owned(_)));
+        assert!(!table.iter().any(|(_, _, action)| *action == PaletteAction::NewTab));
+        assert!(sends.is_empty());
+    }
+
+    #[test]
     fn keybindings_conf_counts_ignored_lines() {
         let mut out = default_keybindings();
         let mut sends = Vec::new();
@@ -15652,7 +15688,7 @@ mod tests {
     // the enter byte, and an empty payload is refused rather than bound
     #[test]
     fn keybindings_conf_send_action_interns_payloads() {
-        let mut out = Vec::new();
+        let mut out = Cow::Owned(Vec::new());
         let mut sends = Vec::new();
         let ignored = apply_keybindings_conf(
             "ctrl+alt+g = send git status\\r\n\
@@ -15672,7 +15708,7 @@ mod tests {
 
     #[test]
     fn keybindings_conf_multibyte_action_is_ignored_not_a_panic() {
-        let mut out = Vec::new();
+        let mut out = Cow::Owned(Vec::new());
         let mut sends = Vec::new();
         let ignored = apply_keybindings_conf("ctrl+alt+u = sendé\nctrl+alt+v = 日本語\n", &mut out, &mut sends);
         assert_eq!(ignored, 2);
