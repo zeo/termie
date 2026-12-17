@@ -909,7 +909,13 @@ impl Grid {
             cells.clear();
             loop {
                 let line = self.line_at(row);
-                cells.extend(line.iter().enumerate().filter(|(_, c)| c.c != '\0').map(|(i, c)| (row, i, c.c)));
+                if let Some(stored) = line.cells.get() {
+                    cells.extend(stored.iter().enumerate().filter(|(_, c)| c.c != '\0').map(|(i, c)| (row, i, c.c)));
+                } else if line.untouched_cols > 0 {
+                    // One delimiter preserves the boundary through a wrapped
+                    // blank row without building its default cells.
+                    cells.push((row, 0, ' '));
+                }
                 row += 1;
                 if !line.wrapped || row == self.rows {
                     break;
@@ -3788,6 +3794,34 @@ mod tests {
             g.put_char(c);
         }
         assert_eq!(g.hint_spans(), [(vec![(0, 4, 10), (1, 0, 10), (2, 0, 4)], "/usr/share/doc/x.txt".to_string())]);
+    }
+
+    #[test]
+    fn hints_keep_implicit_wrapped_spaces_between_tokens() {
+        let mut t = crate::term::Terminal::new(9, 1);
+        // The wide glyph leaves one unused, soft-wrapped row after the
+        // first token in a one-column pane.
+        vte::Parser::new().advance(&mut t, "a/b界/c".as_bytes());
+        let g = &mut t.grid;
+        assert!(g.lines[3].wrapped && g.lines[3].untouched());
+        assert_eq!(
+            g.hint_spans(),
+            [
+                (vec![(0, 0, 1), (1, 0, 1), (2, 0, 1)], "a/b".to_string()),
+                (vec![(4, 0, 2), (5, 0, 1), (6, 0, 1)], "界/c".to_string()),
+            ]
+        );
+        assert!(g.lines[3].untouched());
+        assert!(g.lines[7..].iter().all(Line::untouched));
+
+        // A zero-width placeholder contains no delimiter, so the two
+        // pieces still join if that row has no cells at all.
+        g.lines[3].set_width(0);
+        assert_eq!(
+            g.hint_spans(),
+            [(vec![(0, 0, 1), (1, 0, 1), (2, 0, 1), (4, 0, 2), (5, 0, 1), (6, 0, 1)], "a/b界/c".to_string())]
+        );
+        assert!(g.lines[3].untouched());
     }
 
     #[test]
