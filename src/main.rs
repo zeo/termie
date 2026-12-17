@@ -3370,6 +3370,7 @@ fn pump_bytes(pane: &mut Pane, bytes: &[u8]) {
             handle_kitty(&mut pane.term, &cmd);
         }
     }
+    pane.term.grid.release_cleared_rows();
 }
 
 /// apply a kitty graphics command to a pane's terminal: store/decode images,

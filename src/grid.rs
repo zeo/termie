@@ -280,9 +280,9 @@ pub struct Line {
     // access invalidates this hint; false never means the row has ink.
     blank: bool,
     pub wrapped: bool,
-    // width of a row that has never been touched; its default cells are
-    // allocated on first access, so a fresh screen costs one row per line
-    // the shell actually writes
+    // width of a row that holds no cells of its own, because it was never
+    // touched or was cleared to default cells; they are allocated on first
+    // access, so a screen costs one row per line the shell actually writes
     untouched_cols: u32,
     cells: OnceCell<Vec<Cell>>,
 }
@@ -359,6 +359,12 @@ impl Line {
             return self.untouched_cols > 0 && *blank == Cell::default();
         }
         self.blank && self.cells().first() == Some(blank)
+    }
+
+    fn release(&mut self) {
+        self.untouched_cols = self.len() as u32;
+        self.cells = OnceCell::new();
+        self.blank = true;
     }
 
     fn reset_blank(&mut self) {
@@ -581,6 +587,8 @@ pub struct Grid {
     /// kitty virtual (U=1) placements: image id → the cell box unicode
     /// placeholder cells tile into. position-less, so reflow leaves them alone
     virtual_placements: crate::fxhash::FxHashMap<u32, (u16, u16)>,
+    /// an erase in the default pen ran since the last release_cleared_rows
+    cleared: bool,
 }
 
 /// Stream row slices into their final positions. A long soft-wrapped
@@ -785,6 +793,7 @@ impl Grid {
             reflow_gen: 0,
             prompts: VecDeque::new(),
             tab_stops: default_tab_stops(cols),
+            cleared: false,
         }
     }
 
@@ -2488,6 +2497,7 @@ impl Grid {
             _ => return,
         };
         let blank = self.blank_cell();
+        self.cleared |= blank == Cell::default();
         // For very narrow rows direct stores beat a copy per row. Otherwise
         // fill once in the current colors and copy just the cells, leaving
         // each row's own wrapped flag and allocation intact.
@@ -2817,6 +2827,21 @@ impl Grid {
         });
         if self.placements.len() > 1024 {
             self.placements.remove(0);
+        }
+    }
+
+    /// give back the cells of rows a default-pen erase left blank. runs once
+    /// per batch of output, so a clear-and-redraw loop keeps the rows it
+    /// repaints and frees only the rows still blank afterwards
+    pub fn release_cleared_rows(&mut self) {
+        if !std::mem::take(&mut self.cleared) {
+            return;
+        }
+        let cols = self.cols;
+        for line in &mut self.lines {
+            if line.len() == cols && !line.untouched() && line.already_blank(&Cell::default()) {
+                line.release();
+            }
         }
     }
 
@@ -3287,6 +3312,43 @@ mod tests {
         g.put_char('x');
         g.erase_in_display(2);
         assert_eq!(g.lines[0][0].c, ' ');
+    }
+
+    #[test]
+    fn default_pen_clear_releases_rows_until_the_next_write() {
+        let mut g = Grid::new(4, 12);
+        for row in 0..4 {
+            g.goto(row, 0);
+            g.put_char('x');
+        }
+        g.lines[1].wrapped = true;
+        g.goto(1, 5);
+        g.erase_in_display(0);
+        g.release_cleared_rows();
+        assert!(g.lines[..2].iter().all(|l| l.materialized_cells().is_some()));
+        assert!(g.lines[2..].iter().all(|l| l.materialized_cells().is_none() && l.blank && l.len() == 12));
+
+        // rows repainted in the same batch keep their cells
+        g.erase_in_display(2);
+        assert!(g.lines[..2].iter().all(|l| l.materialized_cells().is_some()));
+        g.goto(0, 0);
+        g.put_char('z');
+        g.release_cleared_rows();
+        assert_eq!(g.lines[0][0].c, 'z');
+        assert!(g.lines[1..].iter().all(|l| l.materialized_cells().is_none() && l.erased_bg() == Some(Color::DefaultBg)));
+        assert!(g.lines[1].wrapped);
+        g.goto(3, 2);
+        g.put_char('y');
+        g.release_cleared_rows();
+        assert_eq!(g.lines[3].len(), 12);
+        assert_eq!(g.lines[3][2].c, 'y');
+        assert!(g.lines[1..3].iter().all(|l| l.materialized_cells().is_none()));
+
+        // a colored erase keeps real cells in that background
+        g.cursor.bg = Color::Indexed(4);
+        g.erase_in_display(2);
+        g.release_cleared_rows();
+        assert!(g.lines.iter().all(|l| l.materialized_cells().is_some() && l.erased_bg() == Some(Color::Indexed(4))));
     }
 
     #[test]

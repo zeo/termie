@@ -262,6 +262,15 @@ fn grid_benches(filter: &Option<String>) {
             g.put_char(black_box(c));
         }
     });
+    // a watch-style loop: clear the screen, then repaint half of it
+    let mut frame = b"\x1b[H\x1b[2J".to_vec();
+    frame.extend(plain_chunk(20 * 67));
+    let mut term = Terminal::new(40, 120);
+    let mut parser = vte::Parser::new();
+    bench("grid_clear_and_redraw_half", filter, Some(frame.len()), 20_000, || {
+        parser.advance(&mut term, black_box(&frame));
+        term.grid.release_cleared_rows();
+    });
 }
 
 fn atlas_benches(filter: &Option<String>) {
@@ -465,6 +474,25 @@ fn mem_benches(filter: &Option<String>) {
                 (heap + after - before_resize) / 1024
             );
             drop(term);
+        }
+    }
+    // a used pane after `clear`: a full screen of output, then the clear and
+    // a fresh prompt, with and without the saved-lines erase
+    for (rows, cols) in [(40usize, 120usize), (60, 240)] {
+        for (clear, tag) in [(&b"\x1b[H\x1b[2J"[..], "ed2"), (b"\x1b[H\x1b[2J\x1b[3J", "ed3")] {
+            let label = format!("mem_after_clear_{tag}_{cols}c");
+            if filter.as_ref().is_some_and(|f| !label.contains(f.as_str())) {
+                continue;
+            }
+            let before = live_bytes();
+            let mut term = Terminal::new(rows, cols);
+            let mut parser = vte::Parser::new();
+            parser.advance(&mut term, &log[..log.len().min(rows * cols * 2)]);
+            term.grid.release_cleared_rows();
+            parser.advance(&mut term, clear);
+            parser.advance(&mut term, b"user@host:~/src$ ");
+            term.grid.release_cleared_rows();
+            println!("{label:<42} {:>12} {:>14}", term.grid.total_lines(), (live_bytes() - before) / 1024);
         }
     }
     // a window before any output: ascii prewarm plus the glyphs of a tab
