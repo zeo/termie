@@ -369,7 +369,7 @@ impl Line {
     }
 
     fn last_text_col(&self) -> Option<usize> {
-        self.iter().rposition(Cell::has_text)
+        self.cells.get()?.iter().rposition(Cell::has_text)
     }
 
     /// cells before the trailing run of default cells
@@ -1387,9 +1387,17 @@ impl Grid {
                 out.clear();
                 return;
             }
-            // clamp both ends to the line length: a resize can shrink lines
-            // between mouse-down and copy, leaving start col past the new width
-            let len = line.len();
+            let wrapped = !block && line.wrapped && abs != hi;
+            // A hard blank row contributes a newline, not allocated cells.
+            // A soft wrap must still keep all of its spaces.
+            let cells = match line.cells.get() {
+                Some(cells) => cells.as_slice(),
+                None if !wrapped => &[],
+                None => line.cells().as_slice(),
+            };
+            // Clamp to the represented length: a resize can shrink a line
+            // between mouse-down and copy, leaving the old column out of bounds.
+            let len = cells.len();
             let (from, to) = if block {
                 (bc0.min(len), (bc1 + 1).min(self.cols).min(len))
             } else {
@@ -1400,8 +1408,7 @@ impl Grid {
             };
             // Soft wraps flow directly into the next row; padding there
             // can be significant. Hard breaks and block rows trim blanks.
-            let wrapped = !block && line.wrapped && abs != hi;
-            let cells = &line[from..to.max(from)];
+            let cells = &cells[from..to.max(from)];
             let end = if wrapped {
                 cells.len()
             } else {
@@ -4101,6 +4108,62 @@ mod tests {
             g.mark_output();
             assert_eq!(g.command_text(&g.focused_block().unwrap()), expected);
         }
+    }
+
+    #[test]
+    fn text_export_preserves_untouched_trailing_and_interior_rows() {
+        let mut g = Grid::new(7, 12);
+        let allocated = |g: &Grid| g.lines.iter().filter(|line| !line.untouched()).count();
+        assert_eq!(g.full_text(), "");
+        assert_eq!(allocated(&g), 0);
+        g.put_char('a');
+        g.goto(3, 0);
+        for c in "b c  ".chars() {
+            g.put_char(c);
+        }
+        // A materialized blank row may still carry visible background color.
+        g.goto(5, 0);
+        g.cursor.bg = Color::Indexed(4);
+        g.erase_in_line(2);
+        assert_eq!(allocated(&g), 3);
+
+        assert_eq!(g.full_span(), Some(((0, 0), (3, 2))));
+        assert_eq!(g.full_text(), "a\n\n\nb c");
+        assert_eq!(g.selected_text((0, 0), (6, 11), false), "a\n\n\nb c\n\n\n");
+        assert_eq!(g.selected_text((0, 1), (6, 2), true), "\n\n\n c\n\n\n");
+        assert_eq!(g.find_seed((3, 0), (3, 11), false).as_deref(), Some("b c"));
+        assert_eq!(g.find_seed((0, 0), (3, 11), false), None);
+        assert_eq!(allocated(&g), 3);
+        assert_eq!(g.lines[5].erased_bg(), Some(Color::Indexed(4)));
+        assert!([1, 2, 4, 6].iter().all(|&row| g.lines[row].untouched()));
+    }
+
+    #[test]
+    fn text_export_keeps_soft_wrap_padding() {
+        let mut g = Grid::new(4, 6);
+        for c in "abc   X".chars() {
+            g.put_char(c);
+        }
+        assert!(g.lines[0].wrapped);
+        assert_eq!(g.full_text(), "abc   X");
+        assert_eq!(g.selected_text((0, 0), (1, 5), true), "abc\nX");
+        assert_eq!(g.find_seed((0, 0), (1, 0), false).as_deref(), Some("abc   X"));
+        assert!(g.lines[2..].iter().all(Line::untouched));
+
+        let mut g = Grid::new(4, 6);
+        g.goto(0, 5);
+        g.put_char('界');
+        assert!(g.lines[0].wrapped);
+        assert_eq!(g.full_text(), "      界");
+        assert!(g.lines[2..].iter().all(Line::untouched));
+
+        // In a one-column pane, the wide character wraps off the only
+        // column without reading or writing that row. Its space still joins.
+        let mut g = Grid::new(4, 1);
+        g.put_char('界');
+        assert!(g.lines[0].untouched() && g.lines[0].wrapped);
+        assert_eq!(g.full_text(), " 界");
+        assert!(g.lines[2..].iter().all(Line::untouched));
     }
 
     #[test]
