@@ -1220,7 +1220,9 @@ impl Grid {
             {
                 *budget -= line.len();
                 let used = line.last_text_col().map_or(0, |col| col + 1);
-                let cells = &line[..used];
+                // Keep the empty run and its cost without materializing a
+                // hard blank row merely to borrow its empty prefix.
+                let cells = if used == 0 { &[][..] } else { &line[..used] };
                 // Search from the right, like the surrounding newest-first
                 // walk. A final wide cell still extends via search_hit.
                 let positions = if cells.iter().rev().any(|c| c.c == '\0') {
@@ -4965,6 +4967,65 @@ mod tests {
         }
         assert_eq!(g.search("漢", false).hits, vec![hit(0, 1, 0, 3)]);
         assert_eq!(g.search("a漢b", false).hits, vec![hit(0, 0, 0, 4)]);
+    }
+
+    #[test]
+    fn search_visits_hard_blank_runs_without_allocating_them() {
+        let mut g = Grid::new(8, 6);
+        for c in "abcde界b".chars() {
+            g.put_char(c);
+        }
+        assert!(g.lines[0].wrapped);
+        g.goto(3, 0);
+        g.cursor.bg = Color::Indexed(4);
+        g.erase_in_line(2);
+        g.goto(5, 0);
+        g.cursor.bg = Color::DefaultBg;
+        for c in "tail".chars() {
+            g.put_char(c);
+        }
+        let untouched = |g: &Grid| [2, 4, 6, 7].iter().all(|&row| g.lines[row].untouched());
+        assert!(untouched(&g));
+
+        // Empty runs still reach the visitor in the same order and the full
+        // width of every physical row is still charged to the walk.
+        let mut budget = 8 * 6;
+        let mut runs = Vec::new();
+        assert!(g.each_logical_run_newest(&mut budget, true, |text, map| {
+            let row = match map {
+                SearchCells::Row(row) => Some(row),
+                SearchCells::Indexed(_) => None,
+            };
+            runs.push((row, text.iter().collect::<String>()));
+            true
+        }));
+        assert_eq!(budget, 0);
+        assert_eq!(
+            runs.iter().map(|(row, text)| (*row, text.as_str())).collect::<Vec<_>>(),
+            [(Some(7), ""), (Some(6), ""), (Some(5), "tail"), (Some(4), ""),
+             (Some(3), ""), (Some(2), ""), (None, "abcde 界b")],
+        );
+        let re = crate::regex::Regex::compile("e 界b$", true).expect("compile");
+        let zero = crate::regex::Regex::compile("^$", true).expect("compile");
+        assert_eq!(g.search("e 界b", true).hits, vec![hit(0, 4, 1, 3)]);
+        assert_eq!(g.search_regex(&re).hits, vec![hit(0, 4, 1, 3)]);
+        assert_eq!(g.search_regex(&zero), SearchMatches::default());
+        assert_eq!(g.search("", true), SearchMatches::default());
+        let limited = g.search_limited("a", true, 12, 10);
+        assert!(limited.hits.is_empty() && limited.budget_exhausted);
+        assert_eq!(g.lines[3].erased_bg(), Some(Color::Indexed(4)));
+        assert!(untouched(&g));
+    }
+
+    #[test]
+    fn search_keeps_wide_wrap_padding_in_a_one_column_pane() {
+        let mut g = Grid::new(4, 1);
+        g.put_char('界');
+        assert!(g.lines[0].wrapped && g.lines[0].untouched());
+        let re = crate::regex::Regex::compile("^ 界$", true).expect("compile");
+        assert_eq!(g.search(" 界", true).hits, vec![hit(0, 0, 1, 1)]);
+        assert_eq!(g.search_regex(&re).hits, vec![hit(0, 0, 1, 1)]);
+        assert!(g.lines[2..].iter().all(Line::untouched));
     }
 
     #[test]
