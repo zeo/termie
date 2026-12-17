@@ -1383,6 +1383,36 @@ mod tests {
     }
 
     #[test]
+    fn owned_clipboard_packets_keep_queue_order_bounds_and_cleanup() {
+        let queue = InputQueue::new();
+        let (packet, confirm) = crate::prepare_clipboard_paste("fixture\r\n界".into(), false);
+        assert_eq!(confirm, Some(2));
+        assert!(queue.try_push(b"older"));
+        assert!(queue.try_push_owned(packet));
+        assert!(queue.try_push(b"newer"));
+        assert_eq!(queue.pop().as_deref(), Some(b"older".as_slice()));
+        assert_eq!(queue.pop().as_deref(), Some("fixture\r界".as_bytes()));
+        assert_eq!(queue.pop().as_deref(), Some(b"newer".as_slice()));
+
+        let (packet, confirm) =
+            crate::prepare_clipboard_paste("x".repeat(MAX_PTY_WRITE_QUEUE_BYTES - 12), true);
+        assert_eq!(confirm, None);
+        assert_eq!(packet.len(), MAX_PTY_WRITE_QUEUE_BYTES);
+        assert!(queue.try_push_owned(packet));
+        assert!(!queue.try_push_owned(vec![b'y']));
+        queue.close();
+        assert!(!queue.try_push_owned(vec![b'z']));
+        let drained = queue.pop().expect("previously queued packet");
+        assert_eq!(drained.len(), MAX_PTY_WRITE_QUEUE_BYTES);
+        assert!(drained.starts_with(b"\x1b[200~") && drained.ends_with(b"\x1b[201~"));
+        assert!(drained[6..drained.len() - 6].iter().all(|&b| b == b'x'));
+        assert!(queue.pop().is_none());
+        let state = queue.state.lock().unwrap();
+        assert_eq!(state.bytes, 0);
+        assert!(state.pending.is_empty());
+    }
+
+    #[test]
     fn capture_stops_at_its_file_size_limit() {
         assert_eq!(capture_len(0, 12), 12);
         let first = capture_len(0, MAX_CAPTURE_BYTES as usize - 1);

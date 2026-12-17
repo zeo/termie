@@ -302,6 +302,48 @@ impl PaneStatus {
     }
 }
 
+/// Clipboard CRLF and LF both land as one CR. Pass through a single line
+/// directly, and build multiline text once rather than chaining replacements.
+fn normalize_clipboard_paste(text: String) -> String {
+    if !text.contains('\n') {
+        return text;
+    }
+    let mut normalized = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        if let Some(line) = line.strip_suffix('\n') {
+            normalized.push_str(line.strip_suffix('\r').unwrap_or(line));
+            normalized.push('\r');
+        } else {
+            normalized.push_str(line);
+        }
+    }
+    normalized
+}
+
+/// Prepare one clipboard packet and, if required, its confirmation line count.
+fn prepare_clipboard_paste(text: String, bracketed: bool) -> (Vec<u8>, Option<usize>) {
+    let normalized = normalize_clipboard_paste(text);
+    if bracketed {
+        // a crafted clipboard carrying its own end-bracket could close the
+        // paste early and run the rest as keystrokes; strip the sequence
+        let sanitized = normalized.replace("\x1b[201~", "");
+        let mut bytes = Vec::with_capacity(sanitized.len() + 12);
+        bytes.extend_from_slice(b"\x1b[200~");
+        bytes.extend_from_slice(sanitized.as_bytes());
+        bytes.extend_from_slice(b"\x1b[201~");
+        return (bytes, None);
+    }
+    let needs_confirmation = normalized.contains('\r');
+    let lines = needs_confirmation.then(|| normalized.split('\r').filter(|l| !l.is_empty()).count());
+    let bytes = normalized.into_bytes();
+    if needs_confirmation {
+        // A pending prompt should not retain spare clipboard capacity.
+        (bytes.into_boxed_slice().into_vec(), lines)
+    } else {
+        (bytes, None)
+    }
+}
+
 fn submits_shell_command(bracketed_paste: bool, bytes: &[u8]) -> bool {
     let wrapped_paste = bracketed_paste
         && bytes.starts_with(b"\x1b[200~")
@@ -6767,7 +6809,6 @@ impl App {
         if text.is_empty() {
             return;
         }
-        let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
         let Some(id) = self.active_focused_id() else {
             return;
         };
@@ -6778,35 +6819,20 @@ impl App {
             .and_then(|r| find_pane(r, id))
             .map(|p| p.term.bracketed_paste)
             .unwrap_or(false);
-        let mut bytes = Vec::new();
-        if bracketed {
-            // a crafted clipboard carrying its own end-bracket could close the
-            // paste early and run the rest as keystrokes; strip the sequence
-            let sanitized = normalized.replace("\x1b[201~", "");
-            bytes = Vec::with_capacity(sanitized.len() + 12);
-            bytes.extend_from_slice(b"\x1b[200~");
-            bytes.extend_from_slice(sanitized.as_bytes());
-            bytes.extend_from_slice(b"\x1b[201~");
-        } else {
-            bytes.extend_from_slice(normalized.as_bytes());
-        }
+        let (bytes, confirm_lines) = prepare_clipboard_paste(text, bracketed);
         // without bracketed paste a multiline paste runs each line as its own
         // command the moment it lands; hold it behind a confirm so a stray paste
         // can't fire a string of commands. bracketed-paste programs (modern
         // shells, full-screen apps) buffer the whole paste safely, so they go straight
-        let has_line_break = normalized.contains('\r');
-        if !bracketed && has_line_break {
-            let lines = normalized.split('\r').filter(|l| !l.is_empty()).count();
+        if let Some(lines) = confirm_lines {
             self.pw.confirm = Some(ConfirmState {
                 prompt: format!("paste {lines} lines into a program with no paste protection?"),
                 buttons: ("paste", "cancel"),
                 action: ConfirmAction::PasteBytes { pane: id, bytes },
             });
             self.redraw();
-        } else if bracketed {
-            self.send_paste_input(id, Cow::Owned(bytes));
         } else {
-            self.send_paste_bytes(id, &bytes);
+            self.send_paste_input(id, Cow::Owned(bytes));
         }
     }
 
@@ -6838,7 +6864,7 @@ impl App {
     /// run a confirmed modal action
     fn run_confirm(&mut self, action: ConfirmAction, event_loop: &ActiveEventLoop) {
         match action {
-            ConfirmAction::PasteBytes { pane, bytes } => self.send_paste_bytes(pane, &bytes),
+            ConfirmAction::PasteBytes { pane, bytes } => self.send_paste_input(pane, Cow::Owned(bytes)),
             ConfirmAction::CloseTab { tab } => self.do_close_tab(tab, event_loop),
             ConfirmAction::CloseOthers { keep } => self.do_close_others(keep),
             ConfirmAction::Quit => self.quit_app(event_loop),
@@ -14587,6 +14613,41 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out waiting for child pid");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn clipboard_paste_normalizes_line_endings_and_preserves_confirmation() {
+        for input in ["", "one", "\r", "\n", "\r\n", "\r\r\n", "\n\r\n\n",
+            "résumé 界 🦭\0\t", "left界\r\n\n中\rright\n", "combining e\u{301}\nlast\r"] {
+            let expected = input.replace("\r\n", "\r").replace('\n', "\r");
+            let lines = expected.contains('\r').then(|| expected.split('\r').filter(|l| !l.is_empty()).count());
+            let (bytes, confirm) = prepare_clipboard_paste(input.into(), false);
+            assert_eq!(bytes, expected.as_bytes());
+            assert_eq!(confirm, lines);
+            assert_eq!(submits_shell_command(false, &bytes), lines.is_some());
+        }
+    }
+
+    #[test]
+    fn clipboard_paste_preserves_the_existing_bracket_wrapper_and_filter() {
+        let (bytes, confirm) = prepare_clipboard_paste("fixture\r\n\x1b[201~\x1b[200~界\n".into(), true);
+        assert_eq!(bytes, "\x1b[200~fixture\r\x1b[200~界\r\x1b[201~".as_bytes());
+        assert_eq!(confirm, None);
+        assert!(!submits_shell_command(true, &bytes));
+
+        let (empty_payload, confirm) = prepare_clipboard_paste("\x1b[201~".into(), true);
+        assert_eq!(empty_payload, b"\x1b[200~\x1b[201~");
+        assert_eq!(confirm, None);
+    }
+
+    #[test]
+    fn clipboard_paste_confirmation_packet_does_not_hold_spare_clipboard_bytes() {
+        let mut input = String::with_capacity(4096);
+        input.push_str("fixture\rsecond");
+        let (bytes, confirm) = prepare_clipboard_paste(input, false);
+        assert_eq!(bytes, b"fixture\rsecond");
+        assert_eq!(confirm, Some(2));
+        assert_eq!(bytes.capacity(), bytes.len());
     }
 
     #[test]
