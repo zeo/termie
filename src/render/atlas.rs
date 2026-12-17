@@ -144,6 +144,15 @@ impl Shelf {
     }
 }
 
+/// one packed color glyph or image waiting for its texture write
+pub(super) struct ColorPatch {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub rgba: Vec<u8>,
+}
+
 /// Half-open bounds of the glyphs packed since the last texture write.
 /// A dirty shelf with no bounds needs a full refresh (repack/device reset).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,14 +225,14 @@ pub struct GlyphAtlas {
     pub dim: u32,
     pub dirty: bool,
     pub(super) dirty_rect: Option<DirtyRect>,
-    /// Independent RGBA shelf, empty until a color glyph or image is packed.
-    pub color_data: Vec<u8>,
-    pub color_dirty: bool,
-    pub(super) color_dirty_rect: Option<DirtyRect>,
+    /// color glyphs and images packed since the last upload; the RGBA shelf
+    /// keeps no cpu mirror, so these are its only pixels outside the gpu
+    pub(super) color_pending: Vec<ColorPatch>,
+    /// the color texture must be swapped for a cleared one before the
+    /// pending patches land, since a repack left stale pixels in it
+    pub(super) color_reset: bool,
     mono_shelf: Shelf,
     color_shelf: Shelf,
-    /// Rows from older packs still needing a clear on the same GPU texture.
-    color_clear_rows: u32,
     /// whether system fonts have been scanned into the db yet (lazy)
     system_loaded: bool,
     fallback_requested: bool,
@@ -335,12 +344,10 @@ impl GlyphAtlas {
             dim: 1024,
             dirty: true,
             dirty_rect: None,
-            color_data: Vec::new(),
-            color_dirty: false,
-            color_dirty_rect: None,
+            color_pending: Vec::new(),
+            color_reset: false,
             mono_shelf: Shelf::new(),
             color_shelf: Shelf::new(),
-            color_clear_rows: 0,
             system_loaded: false,
             fallback_requested: false,
             font_scan: None,
@@ -542,8 +549,21 @@ impl GlyphAtlas {
         DirtyRect::mark(&mut self.dirty, &mut self.dirty_rect, x, y, w, h);
     }
 
-    fn mark_color_dirty(&mut self, x: u32, y: u32, w: u32, h: u32) {
-        DirtyRect::mark(&mut self.color_dirty, &mut self.color_dirty_rect, x, y, w, h);
+    /// queue `rgba` (`w` x `h`, tightly packed) for the color texture at x, y
+    fn push_color(&mut self, x: u32, y: u32, w: u32, h: u32, rgba: Vec<u8>) {
+        debug_assert_eq!(rgba.len(), (w * h * 4) as usize);
+        self.color_pending.push(ColorPatch { x, y, w, h, rgba });
+    }
+
+    /// drop every color glyph and image so they pack again into a fresh
+    /// texture; the mono shelf keeps its cpu mirror and needs no rebuild
+    pub(super) fn forget_color_glyphs(&mut self) {
+        let mono = |g: &mut Option<AtlasGlyph>| !g.is_some_and(|g| g.color);
+        self.cache.retain(|_, g| mono(g));
+        self.cluster_cache.retain(|_, g| mono(g));
+        self.image_cache.clear();
+        self.color_shelf = Shelf::new();
+        self.color_pending = Vec::new();
     }
 
     /// re-measure for new sizes/family and reset the glyph cache, REUSING the
@@ -585,21 +605,17 @@ impl GlyphAtlas {
     }
 
     /// Reuse the populated rows on a same-size repack so a full upload also
-    /// clears old pixels. A dimension change replaces both GPU textures.
+    /// clears old pixels. A dimension change replaces both GPU textures, and
+    /// a used color shelf gets a cleared texture of its own.
     fn repack_at(&mut self, dim: u32) {
         if dim != self.dim {
             self.data = Vec::new();
-            self.color_data = Vec::new();
-            self.color_clear_rows = 0;
             self.dim = dim;
         } else {
             self.data.fill(0);
-            // The one-shot RGBA allocation can span 16 MiB. Only the
-            // populated prefix needs clearing, even on repeated repacks.
-            let rows = self.color_shelf.used_rows();
-            self.color_data[..(rows * self.dim * 4) as usize].fill(0);
-            self.color_clear_rows = self.color_clear_rows.max(rows);
         }
+        self.color_reset |= self.color_shelf != Shelf::new();
+        self.color_pending = Vec::new();
         self.cache.clear();
         self.icon_cache.clear();
         self.cluster_cache.clear();
@@ -609,8 +625,6 @@ impl GlyphAtlas {
         self.color_shelf = Shelf::new();
         self.dirty = true;
         self.dirty_rect = None;
-        self.color_dirty = true;
-        self.color_dirty_rect = None;
     }
 
     fn measure_all(&mut self) {
@@ -807,13 +821,7 @@ impl GlyphAtlas {
             None => return RasterOutcome::NoSpace,
         };
         if is_color {
-            for row in 0..h {
-                let dst = (((y + row) * self.dim + x) * 4) as usize;
-                let src = (row * w * 4) as usize;
-                let n = (w * 4) as usize;
-                self.color_data[dst..dst + n].copy_from_slice(&pixels[src..src + n]);
-            }
-            self.mark_color_dirty(x, y, w, h);
+            self.push_color(x, y, w, h, pixels);
         } else {
             for row in 0..h {
                 let dst = ((y + row) * self.dim + x) as usize;
@@ -1179,13 +1187,7 @@ impl GlyphAtlas {
                     Some(p) => p,
                     None => return RasterOutcome::NoSpace,
                 };
-                for row in 0..h {
-                    let dst = (((y + row) * self.dim + x) * 4) as usize;
-                    let src = (row * w * 4) as usize;
-                    let n = (w * 4) as usize;
-                    self.color_data[dst..dst + n].copy_from_slice(&pixels[src..src + n]);
-                }
-                self.mark_color_dirty(x, y, w, h);
+                self.push_color(x, y, w, h, pixels);
                 let d = self.dim as f32;
                 return RasterOutcome::Glyph(AtlasGlyph {
                     uv_min: [x as f32 / d, y as f32 / d],
@@ -1352,13 +1354,7 @@ impl GlyphAtlas {
             Some(p) => p,
             None => return ImagePack::NoSpace,
         };
-        for row in 0..h {
-            let dst = (((y + row) * self.dim + x) * 4) as usize;
-            let src = (row * w * 4) as usize;
-            self.color_data[dst..dst + (w * 4) as usize]
-                .copy_from_slice(&rgba[src..src + (w * 4) as usize]);
-        }
-        self.mark_color_dirty(x, y, w, h);
+        self.push_color(x, y, w, h, rgba[..needed].to_vec());
         let d = self.dim as f32;
         ImagePack::Ok(AtlasGlyph {
             uv_min: [x as f32 / d, y as f32 / d],
@@ -1379,21 +1375,17 @@ impl GlyphAtlas {
         (self.color_shelf.used_rows() + PAD).next_power_of_two().max(MIN_COLOR_ROWS).min(self.dim)
     }
 
-    /// A full refresh includes cleared rows until the write is queued.
-    pub(super) fn color_upload_data(&self) -> &[u8] {
-        let rows = self.color_shelf.used_rows().max(self.color_clear_rows);
-        &self.color_data[..(rows * self.dim * 4) as usize]
-    }
-
-    /// Repacking keeps old rows long enough to clear the GPU texture. Once
-    /// that upload is queued, an unused color shelf needs no backing at all.
-    pub fn finish_color_upload(&mut self) {
-        self.color_clear_rows = 0;
-        self.color_dirty = false;
-        self.color_dirty_rect = None;
-        if self.color_shelf == Shelf::new() {
-            self.color_data = Vec::new();
-        }
+    /// the rgba of a packed color texel that has not been uploaded yet
+    #[cfg(any(test, debug_assertions))]
+    pub fn pending_color_texel(&self, x: u32, y: u32) -> [u8; 4] {
+        self.color_pending
+            .iter()
+            .rev()
+            .find(|p| (p.x..p.x + p.w).contains(&x) && (p.y..p.y + p.h).contains(&y))
+            .map_or([0; 4], |p| {
+                let i = (((y - p.y) * p.w + x - p.x) * 4) as usize;
+                [p.rgba[i], p.rgba[i + 1], p.rgba[i + 2], p.rgba[i + 3]]
+            })
     }
 
     /// a chrome icon as a coverage glyph `size` px square, drawn like any
@@ -1444,13 +1436,7 @@ impl GlyphAtlas {
     }
 
     fn alloc_color(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
-        let pos = self.color_shelf.alloc(self.dim, w, h)?;
-        // Skip the 4-16 MiB mirror for text-only windows. Once needed,
-        // allocate it in one step: growing it row by row stalls large images.
-        if self.color_data.is_empty() {
-            self.color_data = vec![0; (self.dim * self.dim * 4) as usize];
-        }
-        Some(pos)
+        self.color_shelf.alloc(self.dim, w, h)
     }
 }
 
@@ -1838,9 +1824,8 @@ mod tests {
         let (mut color_alpha, mut alpha_cov) = (0u32, 0u32);
         for gy in 0..g.height as usize {
             for gx in 0..g.width as usize {
-                let p = (ay + gy) * dim + ax + gx;
-                color_alpha += atlas.color_data[p * 4 + 3] as u32;
-                alpha_cov += atlas.data.get(p).copied().unwrap_or(0) as u32;
+                color_alpha += atlas.pending_color_texel((ax + gx) as u32, (ay + gy) as u32)[3] as u32;
+                alpha_cov += atlas.data.get((ay + gy) * dim + ax + gx).copied().unwrap_or(0) as u32;
             }
         }
         assert!(color_alpha > 0, "color glyph must have non-zero rgba in the color atlas");
@@ -1848,61 +1833,36 @@ mod tests {
     }
 
     #[test]
-    fn text_only_atlas_needs_no_color_mirror() {
+    fn color_pixels_wait_only_until_their_upload() {
         let mut atlas = GlyphAtlas::new(16.0, 13.0, 1.0, None, 1.32);
-        assert!(atlas.data.is_empty() && atlas.color_data.is_empty());
         atlas.prewarm_ascii();
-        assert!(!atlas.data.is_empty() && atlas.data.len() < (atlas.dim * atlas.dim) as usize);
-        assert!(atlas.color_data.is_empty());
+        assert!(atlas.color_pending.is_empty());
         assert!(atlas.alloc_color(atlas.dim, 20).is_none());
-        assert!(atlas.color_data.is_empty(), "a failed allocation needs no pixels");
+        assert!(atlas.color_pending.is_empty(), "a failed allocation needs no pixels");
 
-        let row = atlas.dim as usize * 4;
-        let rgba = [1, 2, 3, 255];
+        let rgba = [1, 2, 3, 255, 9, 9, 9, 9];
+        assert!(atlas.get_image(1, &rgba, 1, 1).is_some(), "a longer source packs its first texel");
+        assert_eq!(atlas.pending_color_texel(PAD, PAD), [1, 2, 3, 255]);
+        let patch = &atlas.color_pending[0];
+        assert_eq!((patch.x, patch.y, patch.w, patch.h, patch.rgba.len()), (PAD, PAD, 1, 1, 4));
         assert!(atlas.get_image(1, &rgba, 1, 1).is_some());
-        assert_eq!(atlas.color_data.len(), row * atlas.dim as usize);
-        let offset = row + 4;
-        assert_eq!(&atlas.color_data[offset..offset + 4], &rgba);
+        assert_eq!(atlas.color_pending.len(), 1, "a cached image packs once");
 
-        let len = atlas.color_data.len();
+        assert!(!atlas.color_reset);
         atlas.repack_at(atlas.dim);
-        assert_eq!(atlas.color_data.len(), len);
-        assert!(atlas.color_data.iter().all(|&b| b == 0));
-        assert!(atlas.color_dirty && atlas.color_dirty_rect.is_none());
-        atlas.finish_color_upload();
-        assert_eq!(atlas.color_data.capacity(), 0);
-        assert!(atlas.get_image(1, &rgba, 1, 1).is_some());
-        assert_eq!(&atlas.color_data[offset..offset + 4], &rgba);
-        atlas.finish_color_upload();
-        assert_eq!(&atlas.color_data[offset..offset + 4], &rgba);
-    }
-
-    #[test]
-    fn color_repack_keeps_old_rows_until_the_upload() {
-        let mut atlas = GlyphAtlas::new(16.0, 13.0, 1.0, None, 1.32);
-        let row = atlas.dim as usize * 4;
-        assert!(atlas.color_upload_data().is_empty());
-        assert!(atlas.get_image(1, &[45; 4 * 13], 1, 13).is_some());
-        assert_eq!(atlas.color_upload_data().len(), row * 14);
-        atlas.finish_color_upload();
-
-        // A failed wrap still leaves the populated rows to clear.
-        assert!(atlas.alloc_color(atlas.dim - 2 * PAD, atlas.dim).is_none());
-        assert_eq!(atlas.color_upload_data().len(), row * 14);
+        assert!(atlas.color_pending.is_empty() && atlas.color_reset, "stale texels need a cleared texture");
+        atlas.color_reset = false;
         atlas.repack_at(atlas.dim);
+        assert!(!atlas.color_reset, "an unused color shelf leaves its texture alone");
+
         assert!(atlas.get_image(2, &[78; 4 * 5], 1, 5).is_some());
-        atlas.repack_at(atlas.dim);
-        assert_eq!(atlas.color_upload_data().len(), row * 14);
-        assert!(atlas.color_upload_data().iter().all(|&b| b == 0));
-        assert!(atlas.get_image(3, &[98; 4], 1, 1).is_some());
-        assert_eq!(atlas.color_upload_data().len(), row * 14);
-        atlas.finish_color_upload();
-        assert_eq!(atlas.color_upload_data().len(), row * 2);
-        assert_eq!(&atlas.color_upload_data()[row + 4..row + 8], &[98; 4]);
-
-        atlas.repack_at(atlas.dim);
-        atlas.repack_at(2048);
-        assert!(atlas.color_upload_data().is_empty());
+        drop(std::mem::take(&mut atlas.color_pending));
+        assert_eq!(atlas.color_pending.capacity(), 0);
+        let mono = atlas.cache.len();
+        atlas.forget_color_glyphs();
+        assert_eq!(atlas.cache.len(), mono, "mono glyphs survive a forget");
+        assert!(atlas.get_image(2, &[78; 4 * 5], 1, 5).is_some(), "forgotten images pack again");
+        assert_eq!(atlas.pending_color_texel(PAD, PAD + 4), [78; 4]);
     }
 
     #[test]
@@ -2011,7 +1971,7 @@ mod tests {
         assert!(atlas.alloc_color(30, 40).is_some());
         atlas.repack_at(2048);
         assert_eq!(atlas.dim, 2048);
-        assert!(atlas.data.is_empty() && atlas.color_data.is_empty());
+        assert!(atlas.data.is_empty() && atlas.color_pending.is_empty());
         assert_eq!(atlas.mono_shelf, Shelf::new());
         assert_eq!(atlas.color_shelf, Shelf::new());
         assert!(atlas.dirty && atlas.dirty_rect.is_none(), "grow must flag a full re-upload");
@@ -2019,7 +1979,6 @@ mod tests {
         assert!(atlas.alloc_mono(side, side).is_some());
         assert!(atlas.alloc_color(side, side).is_some());
         assert_eq!(atlas.data.len(), 2048 * 2048);
-        assert_eq!(atlas.color_data.len(), 2048 * 2048 * 4);
     }
 
     // exhausting the 1024 shelf must grow to 2048 and keep returning real glyphs

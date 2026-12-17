@@ -1242,6 +1242,11 @@ fn atlas_texture(device: &wgpu::Device, dim: u32, rows: AtlasRows) -> wgpu::Text
         AtlasRows::Color(height) => ("color-glyph-atlas", wgpu::TextureFormat::Rgba8UnormSrgb, height),
         AtlasRows::Mono(height) => ("glyph-atlas", wgpu::TextureFormat::R8Unorm, height),
     };
+    // a growing color texture copies its old rows across on the gpu
+    let copy = match rows {
+        AtlasRows::Color(_) => wgpu::TextureUsages::COPY_SRC,
+        AtlasRows::Mono(_) => wgpu::TextureUsages::empty(),
+    };
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d { width: dim, height, depth_or_array_layers: 1 },
@@ -1249,7 +1254,7 @@ fn atlas_texture(device: &wgpu::Device, dim: u32, rows: AtlasRows) -> wgpu::Text
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | copy,
         view_formats: &[],
     })
 }
@@ -1708,11 +1713,11 @@ impl Renderer {
         self.icon_sampler = gpu.icon_sampler;
         self.color_sampler = gpu.color_sampler;
         self.atlas_gpu_dim = self.atlas.dim;
-        // re-upload the warm cpu glyph bitmaps onto the fresh textures
+        // re-upload the warm cpu glyph bitmaps onto the fresh textures; color
+        // glyphs kept no cpu copy, so they pack again on their next draw
         self.atlas.dirty = true;
         self.atlas.dirty_rect = None;
-        self.atlas.color_dirty = true;
-        self.atlas.color_dirty_rect = None;
+        self.atlas.forget_color_glyphs();
         self.device_lost.store(false, Ordering::SeqCst);
         log::info!("gpu device recreated");
         Ok(())
@@ -3402,14 +3407,34 @@ impl Renderer {
         // Grow vertically as needed; a repack can release unused rows.
         let mono_rows = self.atlas.mono_texture_rows();
         let color_rows = self.atlas.color_texture_rows();
+        let reset_color = std::mem::take(&mut self.atlas.color_reset);
         let resize_mono = dim != self.atlas_gpu_dim || mono_rows != self.atlas_texture.height();
-        let resize_color = dim != self.atlas_gpu_dim || color_rows != self.color_texture.height();
+        let resize_color = dim != self.atlas_gpu_dim || color_rows != self.color_texture.height() || reset_color;
         if resize_mono || resize_color {
             if resize_mono {
                 self.atlas_texture = atlas_texture(&self.device, dim, AtlasRows::Mono(mono_rows));
             }
             if resize_color {
-                self.color_texture = atlas_texture(&self.device, dim, AtlasRows::Color(color_rows));
+                let fresh = atlas_texture(&self.device, dim, AtlasRows::Color(color_rows));
+                // the color shelf has no cpu mirror, so a taller texture takes
+                // its surviving glyphs from the old one on the gpu; the copy is
+                // submitted before this frame's patches are written over it
+                if !reset_color && dim == self.atlas_gpu_dim {
+                    let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("color-atlas-grow"),
+                    });
+                    encoder.copy_texture_to_texture(
+                        self.color_texture.as_image_copy(),
+                        fresh.as_image_copy(),
+                        wgpu::Extent3d {
+                            width: dim,
+                            height: self.color_texture.height().min(color_rows),
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    self.queue.submit([encoder.finish()]);
+                }
+                self.color_texture = fresh;
             }
             self.atlas_gpu_dim = dim;
             // The screen uniform also carries the two shelf scales.
@@ -3432,15 +3457,22 @@ impl Renderer {
             self.atlas.dirty = false;
             self.atlas.dirty_rect = None;
         }
-        if self.atlas.color_dirty {
-            // On a replacement texture re-upload all surviving glyphs,
-            // not just this frame's dirt. Obsolete rows may extend beyond
-            // the new texture after a repack and don't need clearing.
-            let data = self.atlas.color_upload_data();
-            let len = data.len().min((dim * color_rows * 4) as usize);
-            let rect = if resize_color { None } else { self.atlas.color_dirty_rect };
-            Self::write_atlas_rect(&self.queue, &self.color_texture, &data[..len], dim, 4, rect);
-            self.atlas.finish_color_upload();
+        for patch in std::mem::take(&mut self.atlas.color_pending) {
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.color_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: patch.x, y: patch.y, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &patch.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(patch.w * 4),
+                    rows_per_image: Some(patch.h),
+                },
+                wgpu::Extent3d { width: patch.w, height: patch.h, depth_or_array_layers: 1 },
+            );
         }
     }
 
@@ -7329,6 +7361,8 @@ impl Renderer {
                 atlas, &palette, out, term, 0.0, 0.0, true, 1.0, 1.0, 2.0, CursorShape::Block, None, None, &[], true, 1.0, ligatures,
             );
             atlas.release_run_fonts();
+            // the frame's upload takes the packed color pixels
+            drop(std::mem::take(&mut atlas.color_pending));
         };
         for _ in 0..(iters / 8).max(1) {
             run(atlas, &mut out);
@@ -7645,14 +7679,14 @@ mod tests {
         Renderer::push_image_placements(&mut atlas, &mut out, &term, 0.0, 0.0, 10.0, 20.0, false);
         Renderer::push_placeholder_tile(&mut atlas, &mut out, &term, id, 0, 0, 0.0, 0.0, 10.0, 20.0);
         assert!(out.is_empty());
-        assert!(atlas.color_data.is_empty());
+        assert!(atlas.color_pending.is_empty());
 
         // Scroll one row back into view. The placement is now half visible.
         term.grid.scroll_view(1);
         Renderer::push_image_placements(&mut atlas, &mut out, &term, 0.0, 0.0, 10.0, 20.0, false);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].size, [20.0, 20.0]);
-        assert!(!atlas.color_data.is_empty());
+        assert!(!atlas.color_pending.is_empty());
         Renderer::push_placeholder_tile(&mut atlas, &mut out, &term, id, 1, 0, 0.0, 0.0, 10.0, 20.0);
         assert_eq!(out.len(), 2);
     }
@@ -8266,7 +8300,7 @@ mod gpu_tests {
         r.set_cursor_blink(false);
         r.prewarm_glyphs();
         let plain = r.render_rgba(&[], false, false, true).unwrap();
-        assert!(r.atlas.color_data.is_empty());
+        assert!(r.atlas.color_pending.is_empty());
         assert_eq!(r.color_texture.height(), super::atlas::MIN_COLOR_ROWS);
         r.set_background_image(Some((vec![191; 4 * 8 * 8], 8, 8)), 1.0);
         let color = r.render_rgba(&[], false, false, true).unwrap();
@@ -8282,9 +8316,14 @@ mod gpu_tests {
         r.set_content_pt(15.0);
         assert!(r.render_rgba(&[], false, false, true).unwrap() == color);
         assert_eq!(r.color_texture.height(), super::atlas::MIN_COLOR_ROWS);
-        r.atlas.color_dirty = true;
-        r.atlas.color_dirty_rect = None;
+        // fresh textures as after a lost device: text re-uploads from its cpu
+        // mirror, color glyphs and images pack again on the next draw
+        r.atlas.dirty = true;
+        r.atlas.dirty_rect = None;
+        r.atlas.forget_color_glyphs();
+        r.atlas_gpu_dim = 0;
         assert!(r.render_rgba(&[], false, false, true).unwrap() == color);
+        assert!(r.atlas.color_pending.is_empty());
 
         // A 1024-wide image plus padding forces a grow. The full-upload
         // path must now work with a replacement texture and no mono rows.
@@ -8298,7 +8337,7 @@ mod gpu_tests {
         r.set_background_image(None, 1.0);
         r.set_content_pt(14.0);
         assert!(r.render_rgba(&[], false, false, true).unwrap() == plain);
-        assert_eq!(r.atlas.color_data.capacity(), 0);
+        assert_eq!(r.atlas.color_pending.capacity(), 0);
         assert_eq!(r.color_texture.height(), super::atlas::MIN_COLOR_ROWS);
 
         r.set_background_image(Some((vec![191; 4 * 8 * 8], 8, 8)), 1.0);

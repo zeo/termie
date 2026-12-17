@@ -99,14 +99,14 @@ pub fn render_png(
                         if gl.color {
                             // emoji: composite the glyph's own (srgb) color over
                             // the cell, straight alpha — fg is not applied
-                            let i = ((ay + gy) * dim + ax + gx) * 4;
-                            let a = atlas.color_data[i + 3] as f32 / 255.0;
+                            let texel = atlas.pending_color_texel((ax + gx) as u32, (ay + gy) as u32);
+                            let a = texel[3] as f32 / 255.0;
                             if a <= 0.0 {
                                 continue;
                             }
-                            p[0] = p[0] * (1.0 - a) + srgb_to_lin(atlas.color_data[i]) * a;
-                            p[1] = p[1] * (1.0 - a) + srgb_to_lin(atlas.color_data[i + 1]) * a;
-                            p[2] = p[2] * (1.0 - a) + srgb_to_lin(atlas.color_data[i + 2]) * a;
+                            p[0] = p[0] * (1.0 - a) + srgb_to_lin(texel[0]) * a;
+                            p[1] = p[1] * (1.0 - a) + srgb_to_lin(texel[1]) * a;
+                            p[2] = p[2] * (1.0 - a) + srgb_to_lin(texel[2]) * a;
                         } else {
                             let a = atlas.data[(ay + gy) * dim + ax + gx] as f32 / 255.0;
                             if a <= 0.0 {

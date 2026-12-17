@@ -545,7 +545,7 @@ fn mem_benches(filter: &Option<String>) {
                 black_box(atlas.get(GlyphKey { font, c, bold: false, italic: false }));
             }
         }
-        let mirror = atlas.data.capacity() + atlas.color_data.capacity();
+        let mirror = atlas.data.capacity();
         println!(
             "{label:<42} {:>12} {:>14}",
             format!("mirror {}", mirror / 1024),
@@ -567,7 +567,7 @@ fn mem_benches(filter: &Option<String>) {
         p.advance(&mut term, b"\x1b[1mbold \x1b[3mitalic\x1b[0m e\xcc\x81\xcc\xa3 a\xcc\x88 \xe2\x94\x80\xe2\x94\x82 \xc3\xa9\xc3\xa8\r\n");
         black_box(crate::render::Renderer::bench_draw_grid(&mut atlas, &term, 1, ligatures));
         drop(term);
-        let mirror = atlas.data.capacity() + atlas.color_data.capacity();
+        let mirror = atlas.data.capacity();
         println!(
             "{label:<42} {:>12} {:>14}",
             format!("mirror {}", mirror / 1024),
@@ -603,12 +603,28 @@ fn mem_benches(filter: &Option<String>) {
         vte::Parser::new().advance(&mut term, text.as_bytes());
         black_box(crate::render::Renderer::bench_draw_grid(&mut atlas, &term, 1, true));
         drop(term);
-        let mirror = atlas.data.capacity() + atlas.color_data.capacity();
+        let mirror = atlas.data.capacity();
         println!(
             "{label:<42} {:>12} {:>14}",
             format!("mirror {}", mirror / 1024),
             (live_bytes() - before) / 1024
         );
+    }
+    // a prompt after a build log with a few emoji, measured from a window
+    // that already holds the system font list and a drawn prompt
+    let label = "mem_atlas_emoji";
+    if filter.as_ref().is_none_or(|f| label.contains(f.as_str())) {
+        let mut atlas = GlyphAtlas::new(16.0, 13.0, 2.0, None, 1.32);
+        atlas.prewarm_ascii();
+        atlas.load_system_fonts();
+        let mut term = Terminal::new(40, 120);
+        let mut p = vte::Parser::new();
+        p.advance(&mut term, b"user@host:~$ ");
+        black_box(crate::render::Renderer::bench_draw_grid(&mut atlas, &term, 1, true));
+        let before = live_bytes();
+        p.advance(&mut term, "build ok \u{1F680} tests \u{2728} done \u{1F389}\r\nuser@host:~$ ".as_bytes());
+        black_box(crate::render::Renderer::bench_draw_grid(&mut atlas, &term, 1, true));
+        println!("{label:<42} {:>12} {:>14}", "", (live_bytes() - before) / 1024);
     }
     // session restore: the saved text of a full pane replayed into a new one
     let label = "mem_session_restore_120c";
