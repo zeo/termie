@@ -4779,7 +4779,7 @@ impl App {
     }
 
     fn new(proxy: EventLoopProxy<UserEvent>) -> Self {
-        let p = config::load();
+        let mut p = config::load();
         // install profiles before anything derives from them (palette entries,
         // shell labels in a restored session). each installed wsl distro and
         // each ~/.ssh/config host joins the config profiles as a synthetic
@@ -4787,7 +4787,9 @@ impl App {
         // and '+' dropdown; the global wsl_distro still sets the default distro
         // for the plain wsl shell
         let synthetic = win::wsl_distros().into_iter().map(wsl_profile).chain(ssh_config_profiles());
-        pty::set_profiles(with_synthetic_profiles(p.profiles.clone(), synthetic));
+        // trim spare parse capacity before merging so growth starts at the configured count
+        let profiles = std::mem::take(&mut p.profiles).into_boxed_slice().into_vec();
+        pty::set_profiles(with_synthetic_profiles(profiles, synthetic));
         let cli = parse_args(std::env::args().skip(1));
         let (keybindings, send_inputs, kb_ignored) = load_keybindings();
         #[cfg(target_os = "linux")]
