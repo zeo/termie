@@ -5577,10 +5577,8 @@ impl Renderer {
         let row = (chrome_h + tokens::px(tokens::SPACE_XS + tokens::SPACE_2XS, s)).round();
         let mut y = cy + pad;
         self.dock_hitboxes.clear();
-        // snapshot widget data so the atlas can be borrowed mutably while drawing
-        let widgets: Vec<DockWidget> = self.dock.clone();
-        for (i, w) in widgets.into_iter().enumerate() {
-            let DockWidget { title, lines, draw, canvas_h } = w;
+        // Borrow the widget data while drawing into the separate atlas.
+        for (i, DockWidget { title, lines, draw, canvas_h }) in self.dock.iter().enumerate() {
             let band_top = if i == 0 { cy } else { y - pad * 0.5 };
             if i > 0 {
                 let ry = (y - pad * 0.5).round();
@@ -5597,11 +5595,11 @@ impl Renderer {
                 let avail = (cy + ch - y - pad * 0.5).max(0.0);
                 let bh = (canvas_h.unwrap_or(72.0) * s).min(avail);
                 if bh >= 1.0 {
-                    self.draw_canvas(out, &draw, (dx + pad, y.round(), (dw - pad * 2.0).max(1.0), bh), track);
+                    Self::draw_canvas(&mut self.atlas, &self.palette, out, draw, (dx + pad, y.round(), (dw - pad * 2.0).max(1.0), bh), track);
                     y += bh + pad * 0.5;
                 }
             }
-            for line in &lines {
+            for line in lines {
                 if y > cy + ch - row {
                     break; // clip to dock height; no scroll in v1
                 }
@@ -5615,15 +5613,15 @@ impl Renderer {
 
     /// paint a Tier-2 draw list into the pixel box (bx,by,bw,bh); each primitive's
     /// normalized coords map into the box and are clipped to it
-    fn draw_canvas(&mut self, out: &mut Vec<Instance>, draw: &[DockDraw], rect: (f32, f32, f32, f32), track: f32) {
+    fn draw_canvas(atlas: &mut GlyphAtlas, palette: &Palette, out: &mut Vec<Instance>, draw: &[DockDraw], rect: (f32, f32, f32, f32), track: f32) {
         let (bx, by, bw, bh) = rect;
-        let m = self.atlas.metrics(FontId::Chrome);
+        let m = atlas.metrics(FontId::Chrome);
         let adv = m.cell_w + track;
         for cmd in draw {
             match cmd {
                 DockDraw::Rect { x, y, w, h, color } => {
                     if let Some((rx, ry, rw, rh)) = canvas_rect_px((bx, by, bw, bh), *x, *y, *w, *h) {
-                        let c = self.dock_color(color);
+                        let c = resolve_dock_color(palette, color);
                         Self::push_rect(out, rx.round(), ry.round(), rw, rh, c, 1.0);
                     }
                 }
@@ -5635,19 +5633,13 @@ impl Renderer {
                         let room = ((bx + bw - tx) / adv).floor().max(0.0) as usize;
                         if room > 0 {
                             let clipped: String = text.chars().take(room).collect();
-                            let c = self.dock_color(color);
-                            let _ = Self::draw_text(&mut self.atlas, out, FontId::Chrome, tx, ty, &clipped, c, 1.0, track);
+                            let c = resolve_dock_color(palette, color);
+                            let _ = Self::draw_text(atlas, out, FontId::Chrome, tx, ty, &clipped, c, 1.0, track);
                         }
                     }
                 }
             }
         }
-    }
-
-    /// resolve a Tier-2 color spec (a palette role name or a #hex string) to an
-    /// Rgb, falling back to the dock body color for anything unrecognized
-    fn dock_color(&self, spec: &str) -> Rgb {
-        resolve_dock_color(&self.palette, spec)
     }
 
     /// parse "#rgb" or "#rrggbb" (leading # already stripped) into an Rgb
