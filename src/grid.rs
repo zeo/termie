@@ -2027,7 +2027,9 @@ impl Grid {
         let to = b.end.map_or(live_end, |e| e.saturating_sub(1)).min(live_end);
         // skip blank rows the shell left before the next prompt
         let to = (from..=to).rev().find(|&l| {
-            self.line_at_abs(l).is_some_and(|line| line.iter().any(|c| c.cluster != 0 || !matches!(c.c, ' ' | '\0')))
+            self.line_at_abs(l)
+                .and_then(|line| line.cells.get())
+                .is_some_and(|cells| cells.iter().any(Cell::has_text))
         })?;
         Some(((from, 0), (to, self.cols)))
     }
@@ -4082,6 +4084,55 @@ mod tests {
         }
         g.linefeed();
         assert_eq!(g.selected_text(sel.0, sel.1, false), "bb");
+    }
+
+    #[test]
+    fn command_output_keeps_untouched_suffix_lazy_before_and_after_the_next_prompt() {
+        let mut t = crate::term::Terminal::new(8, 12);
+        let mut parser = vte::Parser::new();
+        parser.advance(&mut t, b"\x1b]133;A\x07$ \x1b]133;B\x07fixture\r\n\x1b]133;C\x07");
+        let block = t.grid.focused_block().expect("marked command");
+        assert_eq!(block.mark.output, Some(1));
+        assert_eq!(block.end, None);
+        assert_eq!(t.grid.output_span(&block), None);
+        assert!(t.grid.lines[1..].iter().all(Line::untouched));
+
+        parser.advance(&mut t, b"\x1b[7;1H\x1b[44m\x1b[2K\x1b[0m\x1b[2;1H");
+        assert_eq!(t.grid.output_span(&block), None);
+        assert_eq!(t.grid.lines[6].erased_bg(), Some(Color::Indexed(4)));
+        assert!([1, 2, 3, 4, 5, 7].iter().all(|&row| t.grid.lines[row].untouched()));
+
+        parser.advance(&mut t, "abcdefghijk界z".as_bytes());
+        assert!(t.grid.lines[1].wrapped);
+        let expected = Some(((1, 0), (2, 12)));
+        assert_eq!(t.grid.output_span(&block), expected);
+        let (start, end) = expected.unwrap();
+        assert_eq!(t.grid.selected_text(start, end, false), "abcdefghijk 界z");
+        assert!([3, 4, 5, 7].iter().all(|&row| t.grid.lines[row].untouched()));
+
+        parser.advance(&mut t, b"\r\n\x1b]133;D;0\x07\x1b]133;A\x07next> ");
+        let done = t.grid.focused_block().expect("completed command");
+        assert_eq!(done.end, Some(3));
+        assert_eq!(t.grid.output_span(&done), expected);
+        assert_eq!(t.grid.selected_text(start, end, false), "abcdefghijk 界z");
+        assert!([4, 5, 7].iter().all(|&row| t.grid.lines[row].untouched()));
+    }
+
+    #[test]
+    fn command_output_selection_still_clips_an_evicted_block() {
+        let mut t = crate::term::Terminal::new(4, 16);
+        t.set_scrollback_limit(2);
+        let mut parser = vte::Parser::new();
+        parser.advance(&mut t, b"\x1b]133;A\x07$ \x1b]133;B\x07fixture\r\n\x1b]133;C\x07old");
+        let stale = t.grid.focused_block().expect("marked command");
+        for i in 0..12 {
+            parser.advance(&mut t, format!("\r\nline {i:02}").as_bytes());
+        }
+        assert_eq!(t.grid.abs_base(), 8);
+        assert_eq!(t.grid.focused_block(), None);
+        let (a, b) = t.grid.output_span(&stale).expect("retained rows in stale span");
+        assert_eq!((a, b), ((1, 0), (13, 16)));
+        assert_eq!(t.grid.selected_text(a, b, false), "line 06\nline 07\nline 08\nline 09\nline 10\nline 11");
     }
 
     #[test]
