@@ -423,7 +423,8 @@ impl std::ops::DerefMut for Line {
 }
 
 fn word_class_at(line: &Line, col: usize) -> u8 {
-    let c = line.get(col).map_or(' ', |cell| cell.c);
+    // Implicit rows and compacted history padding contain only spaces.
+    let c = line.cells.get().and_then(|cells| cells.get(col)).map_or(' ', |cell| cell.c);
     let c = if c == '\0' && col > 0 { line[col - 1].c } else { c };
     if c == ' ' || c == '\0' {
         0
@@ -3839,6 +3840,25 @@ mod tests {
         assert_eq!(g.links.len(), MAX_LINKS);
         g.set_link(Some("https://example.test/overflow"));
         assert_eq!(g.cursor.link, 0);
+    }
+
+    #[test]
+    fn word_navigation_preserves_implicit_rows_and_colored_blanks() {
+        let mut t = crate::term::Terminal::new(8, 12);
+        vte::Parser::new().advance(&mut t, b"ready> \x1b[4;1H\x1b[44m\x1b[2K\x1b[0m\x1b[1;8H");
+        let g = &t.grid;
+        let unwritten = [1, 2, 4, 5, 6, 7];
+        assert!(unwritten.iter().all(|&row| g.lines[row].untouched()));
+        assert_eq!(g.lines[3].erased_bg(), Some(Color::Indexed(4)));
+
+        let start = (g.viewport_to_abs(0), g.cursor.col);
+        let last = (g.viewport_to_abs(7), 11);
+        assert_eq!(g.word_boundary(start, true), last);
+        assert_eq!(g.word_boundary(last, false), (start.0, 5));
+        assert_eq!(g.word_bounds(4, 6), (0, 11));
+        assert_eq!(g.word_bounds(3, 6), (0, 11));
+        assert!(unwritten.iter().all(|&row| g.lines[row].untouched()));
+        assert_eq!(g.lines[3].erased_bg(), Some(Color::Indexed(4)));
     }
 
     #[test]
