@@ -4104,16 +4104,15 @@ mod tests {
 
         parser.advance(&mut t, "abcdefghijk界z".as_bytes());
         assert!(t.grid.lines[1].wrapped);
-        let expected = Some(((1, 0), (2, 12)));
-        assert_eq!(t.grid.output_span(&block), expected);
-        let (start, end) = expected.unwrap();
+        let (start, end) = ((1, 0), (2, 12));
+        assert_eq!(t.grid.output_span(&block), Some((start, end)));
         assert_eq!(t.grid.selected_text(start, end, false), "abcdefghijk 界z");
         assert!([3, 4, 5, 7].iter().all(|&row| t.grid.lines[row].untouched()));
 
         parser.advance(&mut t, b"\r\n\x1b]133;D;0\x07\x1b]133;A\x07next> ");
         let done = t.grid.focused_block().expect("completed command");
         assert_eq!(done.end, Some(3));
-        assert_eq!(t.grid.output_span(&done), expected);
+        assert_eq!(t.grid.output_span(&done), Some((start, end)));
         assert_eq!(t.grid.selected_text(start, end, false), "abcdefghijk 界z");
         assert!([4, 5, 7].iter().all(|&row| t.grid.lines[row].untouched()));
     }
