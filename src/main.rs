@@ -4571,6 +4571,20 @@ fn reset_zoom_gesture(window: &mut PaneWindow) {
     window.zoom_delta_kind = None;
 }
 
+fn terminal_url_at(g: &grid::Grid, row: usize, col: usize) -> Option<(usize, usize, usize, String)> {
+    // an explicit OSC 8 hyperlink on the cell wins over url autodetection
+    let cells = g.line_at(row).materialized_cells()?;
+    let cell_link = cells.get(col)?.link;
+    if let Some(uri) = g.link_uri(cell_link)
+        && win::web_url_is_safe(uri)
+    {
+        let (start, end) = g.link_span(row, col, cell_link);
+        return Some((row, start, end, uri.to_string()));
+    }
+    let (start, end, url) = g.url_in_viewport_row(row, col, cells)?;
+    win::web_url_is_safe(&url).then_some((row, start, end, url))
+}
+
 fn link_preview_matches(
     span: Option<(usize, usize, usize)>,
     target: Option<&str>,
@@ -5836,17 +5850,7 @@ impl App {
         let id = self.active_focused_id()?;
         let root = self.pw.tabs.get(self.pw.active_tab)?.root.as_ref()?;
         let p = find_pane(root, id)?;
-        let g = &p.term.grid;
-        // an explicit OSC 8 hyperlink on the cell wins over url autodetection
-        let cell_link = g.line_at(row).get(col).map(|c| c.link).unwrap_or(0);
-        if let Some(uri) = g.link_uri(cell_link)
-            && win::web_url_is_safe(uri)
-        {
-            let (start, end) = g.link_span(row, col, cell_link);
-            return Some((row, start, end, uri.to_string()));
-        }
-        let (start, end, url) = g.url_at(row, col)?;
-        win::web_url_is_safe(&url).then_some((row, start, end, url))
+        terminal_url_at(&p.term.grid, row, col)
     }
 
     fn focused_link_revision(&self) -> Option<LinkRevision> {
@@ -16217,6 +16221,78 @@ restored from the last session"), "{text:?}");
         reset_zoom_gesture(&mut window);
         assert_eq!(window.zoom_accum, 0.0);
         assert_eq!(window.zoom_delta_kind, None);
+    }
+
+    #[test]
+    fn terminal_url_at_leaves_unused_default_rows_lazy() {
+        let mut t = term::Terminal::new(8, 40);
+        let mut parser = vte::Parser::new();
+        parser.advance(&mut t, b"prompt> \x1b[3;1H\x1b[44m\x1b[2K\x1b[0m");
+        let g = &t.grid;
+        for row in [1, 3, 7] {
+            assert!(g.line_at(row).materialized_cells().is_none());
+            for col in [0, 12, 39, 40] {
+                assert_eq!(terminal_url_at(g, row, col), None);
+            }
+            assert!(g.line_at(row).materialized_cells().is_none());
+        }
+        // Styled blanks have storage and still are not URLs.
+        assert_eq!(g.line_at(2).erased_bg(), Some(color::Color::Indexed(4)));
+        assert!(g.line_at(2).materialized_cells().is_some());
+        assert_eq!(terminal_url_at(g, 2, 0), None);
+        assert_eq!(terminal_url_at(g, 0, 2), None);
+    }
+
+    #[test]
+    fn terminal_url_at_preserves_explicit_precedence_wrap_and_fresh_preview() {
+        let mut t = term::Terminal::new(8, 64);
+        let mut parser = vte::Parser::new();
+        parser.advance(&mut t, b"\x1b]8;;https://shown.invalid\x07https://masked.invalid.\x1b]8;;\x07");
+        let shown = terminal_url_at(&t.grid, 0, 2).expect("explicit web link");
+        assert_eq!(shown, (0, 0, "https://masked.invalid.".len(), "https://shown.invalid".into()));
+        // Replacing the same visible text must not confirm an old preview.
+        parser.advance(&mut t, b"\r\x1b]8;;https://fresh.invalid\x07https://masked.invalid.\x1b]8;;\x07");
+        let (row, start, end, fresh) = terminal_url_at(&t.grid, 0, 2).expect("replacement web link");
+        assert_eq!((row, start, end), (shown.0, shown.1, shown.2));
+        assert_eq!(fresh, "https://fresh.invalid");
+        let span = Some((row, start, end));
+        assert!(!link_preview_matches(span, Some(&shown.3), row, start, end, &fresh));
+        assert!(link_preview_matches(span, Some(&fresh), row, start, end, &fresh));
+
+        parser.advance(&mut t, b"\r\n\x1b]8;;file:///fixture\x07https://bare.invalid/x).\x1b]8;;\x07");
+        let bare = "https://bare.invalid/x";
+        assert_eq!(terminal_url_at(&t.grid, 1, 10), Some((1, 0, bare.len(), bare.into())));
+        assert_eq!(terminal_url_at(&t.grid, 1, bare.len()), None);
+        parser.advance(&mut t, b"\r\n\x1b]8;;https://space.invalid\x07   \x1b]8;;\x07");
+        assert_eq!(terminal_url_at(&t.grid, 2, 1), Some((2, 0, 3, "https://space.invalid".into())));
+
+        parser.advance(&mut t, "\x1b[4;64H\x1b]8;;https://wide.invalid\x07界z \x1b]8;;\x07".as_bytes());
+        assert!(t.grid.line_at(3).wrapped);
+        for col in 0..4 {
+            assert_eq!(terminal_url_at(&t.grid, 4, col), Some((4, 0, 4, "https://wide.invalid".into())));
+        }
+        assert_eq!(terminal_url_at(&t.grid, 4, 4), None);
+    }
+
+    #[test]
+    fn terminal_url_at_respects_compacted_and_evicted_viewport_rows() {
+        let mut t = term::Terminal::new(4, 32);
+        t.set_scrollback_limit(2);
+        vte::Parser::new().advance(
+            &mut t,
+            b"\x1b]8;;https://evicted.invalid\x07old\x1b]8;;\x07\r\nhttps://kept.invalid/a\r\n\r\nfour\r\nfive\r\nsix\r\nseven",
+        );
+        let g = &mut t.grid;
+        assert!(g.line_at_abs(0).is_none());
+        g.scroll_view(200);
+        assert_eq!(g.viewport_to_abs(0), 1);
+        let kept = "https://kept.invalid/a";
+        assert_eq!(terminal_url_at(g, 0, 10), Some((0, 0, kept.len(), kept.into())));
+        assert_eq!(terminal_url_at(g, 0, 31), None);
+        assert_eq!(terminal_url_at(g, 1, 0), None);
+        g.scroll_view(-200);
+        assert_eq!(g.viewport_to_abs(0), 3);
+        assert_eq!(terminal_url_at(g, 0, 0), None);
     }
 
     #[test]

@@ -339,6 +339,11 @@ impl Line {
         }
     }
 
+    /// Read existing row cells without allocating untouched default blanks.
+    pub(crate) fn materialized_cells(&self) -> Option<&[Cell]> {
+        self.cells.get().map(Vec::as_slice)
+    }
+
     pub fn erased_bg(&self) -> Option<Color> {
         if !self.blank {
             None
@@ -832,12 +837,16 @@ impl Grid {
 
     /// the http(s) url under viewport cell (row, col), as (col_start, col_end,
     /// url) with col_end exclusive; None if the cell isn't inside a web link.
-    /// rows are viewport-relative so this reads through line_at
-    pub fn url_at(&self, row: usize, col: usize) -> Option<(usize, usize, String)> {
+    /// reuses the already inspected materialized cells for this viewport row.
+    pub(crate) fn url_in_viewport_row(
+        &self,
+        row: usize,
+        col: usize,
+        line: &[Cell],
+    ) -> Option<(usize, usize, String)> {
         if row >= self.rows {
             return None;
         }
-        let line = self.line_at(row);
         let n = line.len();
         if col >= n {
             return None;
@@ -3786,13 +3795,14 @@ mod tests {
         for c in "see http://a.com/x.".chars() {
             g.put_char(c);
         }
+        let cells = g.line_at(0).materialized_cells().expect("written URL row");
         // cursor inside the url -> detected, trailing '.' trimmed
-        let (s, e, url) = g.url_at(0, 10).expect("url under cursor");
+        let (s, e, url) = g.url_in_viewport_row(0, 10, cells).expect("url under cursor");
         assert_eq!(url, "http://a.com/x");
         assert_eq!(s, 4);
         assert_eq!(e, 4 + "http://a.com/x".len());
         // cursor over the leading "see" is not a link
-        assert!(g.url_at(0, 1).is_none());
+        assert!(g.url_in_viewport_row(0, 1, cells).is_none());
     }
 
     #[test]
