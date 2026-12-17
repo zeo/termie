@@ -256,8 +256,11 @@ pub struct GlyphAtlas {
     /// a font system holding only the content family, shaping ligature runs;
     /// harfrust builds every gsub/gpos lookup of a face on its first full
     /// shape and keeps them as long as the face is cached, so runs shape here
-    /// and the renderer drops it after each frame's grids
+    /// and the renderer drops it after each frame
     run_fonts: Option<FontSystem>,
+    /// harfrust shaped in `font_system` since the last release, so its face
+    /// cache holds lookup tables (about 900 KiB once an emoji has shaped)
+    shaped_fully: bool,
 }
 
 const PAD: u32 = 1;
@@ -359,6 +362,7 @@ impl GlyphAtlas {
             image_cache: FxHashMap::default(),
             image_repacked_this_frame: false,
             run_fonts: None,
+            shaped_fully: false,
         };
 
         atlas.measure_all();
@@ -371,10 +375,16 @@ impl GlyphAtlas {
         self.image_repacked_this_frame = false;
     }
 
-    /// free the ligature-run font system and the lookup tables it built; the
-    /// next uncached run builds a fresh one
-    pub fn release_run_fonts(&mut self) {
+    /// free the lookup tables harfrust built this frame: drop the ligature-run
+    /// font system, and rebuild the main one around the same db (face ids and
+    /// fallback order stay) when full shaping ran in it
+    pub fn release_frame_fonts(&mut self) {
         self.run_fonts = None;
+        if std::mem::take(&mut self.shaped_fully) {
+            let locale = self.font_system.locale().to_string();
+            let db = std::mem::take(self.font_system.db_mut());
+            self.font_system = FontSystem::new_with_locale_and_db(locale, db);
+        }
     }
 
     pub fn metrics(&self, font: FontId) -> FontMetrics {
@@ -471,6 +481,7 @@ impl GlyphAtlas {
             .set_text(SAMPLE, &attrs, Shaping::Advanced, None);
         self.buffer
             .shape_until_scroll(&mut self.font_system, false);
+        self.shaped_fully = true;
         let Some(run) = self.buffer.layout_runs().next() else {
             return false;
         };
@@ -855,6 +866,7 @@ impl GlyphAtlas {
         }
         self.buffer.set_text(text, attrs, Shaping::Advanced, None);
         self.buffer.shape_until_scroll(&mut self.font_system, false);
+        self.shaped_fully = true;
     }
 
     /// basic shaping found the first glyph in a static face of `family` itself
@@ -1148,6 +1160,7 @@ impl GlyphAtlas {
         self.buffer.set_metrics(Metrics::new(m.px, m.line_height));
         self.buffer.set_text(text, &attrs, Shaping::Advanced, None);
         self.buffer.shape_until_scroll(&mut self.font_system, false);
+        self.shaped_fully = true;
 
         let mut keys: Vec<(i32, _)> = Vec::new();
         if let Some(run) = self.buffer.layout_runs().next() {
@@ -1832,6 +1845,30 @@ mod tests {
         assert_eq!(alpha_cov, 0, "color glyph must not also be stored in the alpha atlas");
     }
 
+    // rebuilding the main font system keeps the db, so fallback picks the
+    // same faces and every glyph packs exactly as it does without a release
+    #[test]
+    fn released_font_system_shapes_fallbacks_the_same() {
+        let text = ["e\u{0301}", "a\u{0308}\u{0323}"];
+        let chars = ['\u{1F680}', '\u{2728}', '\u{4E2D}', '\u{05D0}', '\u{1F389}'];
+        let draw = |release: bool| {
+            let mut a = GlyphAtlas::new(16.0, 13.0, 1.0, None, 1.32);
+            a.load_system_fonts();
+            let mut glyphs = Vec::new();
+            for (i, c) in chars.into_iter().enumerate() {
+                glyphs.push(a.get_cluster(text[i % text.len()], i % 2 == 1, false));
+                glyphs.push(a.get(GlyphKey { font: FontId::Content, c, bold: false, italic: false }));
+                if release {
+                    a.release_frame_fonts();
+                    assert!(!a.shaped_fully);
+                }
+            }
+            let color: Vec<_> = a.color_pending.iter().map(|p| (p.x, p.y, p.w, p.h, p.rgba.clone())).collect();
+            (glyphs, a.data.clone(), color)
+        };
+        assert!(draw(true) == draw(false));
+    }
+
     #[test]
     fn color_pixels_wait_only_until_their_upload() {
         let mut atlas = GlyphAtlas::new(16.0, 13.0, 1.0, None, 1.32);
@@ -2054,7 +2091,7 @@ mod tests {
         }
         let strip = a.get_run("==>", false, false);
         assert!(strip.is_some() && a.run_fonts.is_some());
-        a.release_run_fonts();
+        a.release_frame_fonts();
         assert!(a.run_fonts.is_none());
         assert_eq!(a.get_run("==>", false, false), strip);
     }

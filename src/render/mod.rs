@@ -4690,7 +4690,6 @@ impl Renderer {
                     }
                 }
             }
-            atlas.release_run_fonts();
         }
 
         // panes meet on one shared hairline, and focus reads as the other
@@ -6916,6 +6915,7 @@ impl Renderer {
             self.recreate(w)?;
         }
         let instances = self.build(panes, focused, maximized, bare);
+        self.atlas.release_frame_fonts();
         self.upload_atlas();
 
         self.reserve_instances(instances.len() as u64);
@@ -7155,6 +7155,7 @@ impl Renderer {
     pub fn render_rgba(&mut self, panes: &[PaneView], focused: bool, maximized: bool, bare: bool) -> std::io::Result<Vec<u8>> {
         use std::io::Error;
         let instances = self.build(panes, focused, maximized, bare);
+        self.atlas.release_frame_fonts();
         self.upload_atlas();
 
         self.reserve_instances(instances.len() as u64);
@@ -7360,7 +7361,7 @@ impl Renderer {
             Self::draw_grid(
                 atlas, &palette, out, term, 0.0, 0.0, true, 1.0, 1.0, 2.0, CursorShape::Block, None, None, &[], true, 1.0, ligatures,
             );
-            atlas.release_run_fonts();
+            atlas.release_frame_fonts();
             // the frame's upload takes the packed color pixels
             drop(std::mem::take(&mut atlas.color_pending));
         };

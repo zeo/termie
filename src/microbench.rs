@@ -304,7 +304,19 @@ fn atlas_benches(filter: &Option<String>) {
         }
         i += 1;
         black_box(atlas.get_run(&run, false, false));
-        atlas.release_run_fonts();
+        atlas.release_frame_fonts();
+    });
+
+    // a new emoji in every frame: each one shapes in full through the system
+    // emoji font, whose lookup tables are rebuilt after every release
+    atlas.load_system_fonts();
+    let emoji: Vec<char> = (0x1F300..0x1F650).chain(0x1F680..0x1F6C6).filter_map(char::from_u32).collect();
+    let mut i = 0usize;
+    bench("atlas_get_emoji_miss", filter, None, 200, || {
+        let (bold, italic) = ((i / emoji.len()) & 1 == 1, (i / emoji.len()) & 2 == 2);
+        black_box(atlas.get(GlyphKey { font: FontId::Content, c: emoji[i % emoji.len()], bold, italic }));
+        i += 1;
+        atlas.release_frame_fonts();
     });
 }
 
