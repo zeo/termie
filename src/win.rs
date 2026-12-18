@@ -2127,15 +2127,17 @@ pub fn clipboard_get() -> ClipboardRead {
 
 /// linux clipboard via copypasta (smithay-clipboard on wayland, x11-clipboard
 /// on x11). the provider isn't Send, and every caller is on the UI thread, so
-/// it lives in a thread-local initialized once from the first window's display
+/// it lives in a thread-local set up from the first window's display
 #[cfg(all(unix, not(target_os = "macos")))]
 mod unix_clipboard {
     use copypasta::ClipboardProvider;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     thread_local! {
-        pub(super) static CLIP: RefCell<Option<Box<dyn ClipboardProvider>>> =
-            const { RefCell::new(None) };
+        static CLIP: RefCell<Option<Box<dyn ClipboardProvider>>> = const { RefCell::new(None) };
+        // x11 opens two server connections of its own and a selection thread,
+        // so it waits for the first copy or paste
+        static X11_PENDING: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(super) fn init(window: &winit::window::Window) {
@@ -2145,10 +2147,10 @@ mod unix_clipboard {
         };
         CLIP.with(|c| {
             let mut c = c.borrow_mut();
-            if c.is_some() {
+            if c.is_some() || X11_PENDING.get() {
                 return;
             }
-            *c = match dh.as_raw() {
+            match dh.as_raw() {
                 RawDisplayHandle::Wayland(w) => {
                     // the wayland clipboard rides the compositor connection the
                     // window already holds; the display outlives every window
@@ -2157,15 +2159,30 @@ mod unix_clipboard {
                             w.display.as_ptr(),
                         )
                     };
-                    Some(Box::new(clip) as Box<dyn ClipboardProvider>)
+                    *c = Some(Box::new(clip));
                 }
-                _ => copypasta::x11_clipboard::X11ClipboardContext::<
+                _ => X11_PENDING.set(true),
+            }
+        });
+    }
+
+    pub(super) fn with<R>(f: impl FnOnce(&mut Box<dyn ClipboardProvider>) -> R) -> Option<R> {
+        CLIP.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.is_none() && X11_PENDING.replace(false) {
+                *c = copypasta::x11_clipboard::X11ClipboardContext::<
                     copypasta::x11_clipboard::Clipboard,
                 >::new()
                 .ok()
-                .map(|c| Box::new(c) as Box<dyn ClipboardProvider>),
-            };
-        });
+                .map(|c| Box::new(c) as Box<dyn ClipboardProvider>);
+            }
+            c.as_mut().map(f)
+        })
+    }
+
+    pub(super) fn shutdown() {
+        X11_PENDING.set(false);
+        drop(CLIP.take());
     }
 }
 
@@ -2179,28 +2196,19 @@ pub fn clipboard_init(_window: &winit::window::Window) {
 /// drop the wayland clipboard while winit's display connection is still alive
 pub fn clipboard_shutdown() {
     #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let clipboard = unix_clipboard::CLIP.with(|clipboard| clipboard.borrow_mut().take());
-        drop(clipboard);
-    }
+    unix_clipboard::shutdown();
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn clipboard_set(text: &str) {
-    unix_clipboard::CLIP.with(|c| {
-        if let Some(p) = c.borrow_mut().as_mut() {
-            let _ = p.set_contents(text.to_string());
-        }
+    unix_clipboard::with(|p| {
+        let _ = p.set_contents(text.to_string());
     });
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn clipboard_get() -> ClipboardRead {
-    unix_clipboard::CLIP.with(|c| {
-        bounded_clipboard_text(
-            c.borrow_mut().as_mut().and_then(|p| p.get_contents().ok()).unwrap_or_default(),
-        )
-    })
+    bounded_clipboard_text(unix_clipboard::with(|p| p.get_contents().ok()).flatten().unwrap_or_default())
 }
 
 /// register a process-global hotkey on a dedicated thread and call `on_press`
