@@ -598,6 +598,7 @@ fn rewrap_rows(
     mut skip: usize,
     len: usize,
     width: usize,
+    compact_tail: bool,
     out: &mut Vec<Line>,
 ) {
     let mut left = len - skip;
@@ -608,7 +609,9 @@ fn rewrap_rows(
         let mut src = &row[start..];
         while left > 0 && !src.is_empty() {
             if cells.is_empty() {
-                cells.reserve_exact(width);
+                // A short final history row is compacted by the caller.
+                // Don't allocate or fill right padding just to trim it there.
+                cells.reserve_exact(if compact_tail { left.min(width) } else { width });
             }
             let n = left.min(src.len()).min(width - cells.len());
             cells.extend_from_slice(&src[..n]);
@@ -621,7 +624,9 @@ fn rewrap_rows(
     }
     debug_assert_eq!(left, 0);
     if !cells.is_empty() || len == 0 {
-        cells.resize(width, Cell::default());
+        if !compact_tail {
+            cells.resize(width, Cell::default());
+        }
         out.push(Line::new(cells, false));
     }
 }
@@ -1812,7 +1817,7 @@ impl Grid {
                     rows.for_each(drop);
                 } else {
                     let skip = evicted.saturating_sub(start) * new_cols;
-                    rewrap_rows(rows, skip, len, new_cols, &mut np);
+                    rewrap_rows(rows, skip, len, new_cols, next_row - evicted <= history, &mut np);
                     // Only the final segment is a hard row; all earlier
                     // segments in this group keep full width.
                     if np.len() <= history {
@@ -4787,6 +4792,73 @@ mod tests {
         assert!(g.lines[1][3].attrs.inverse());
         assert_eq!((g.cursor.row, g.cursor.col), (1, 3));
         assert!(g.lines.iter().all(|l| !l.wrapped && l.len() == 9 && l.capacity() == 9));
+    }
+
+    #[test]
+    fn rewrap_only_pads_partial_rows_for_the_live_grid() {
+        let bce = Cell { bg: Color::Indexed(4), ..Cell::default() };
+        for tail in [Cell::default(), bce] {
+            for compact in [false, true] {
+                let ink = Cell { c: 'x', ..Cell::default() };
+                let rows = [Line::new(vec![ink; 7], true), Line::new(vec![ink, tail], false)];
+                let mut out = Vec::new();
+                rewrap_rows(rows.into_iter(), 4, 9, 4, compact, &mut out);
+                assert_eq!(out.len(), 2);
+                assert!(out[0].wrapped && !out[1].wrapped);
+                assert_eq!(out[0][..], [ink; 4]);
+                assert_eq!(out[1][0], tail);
+                assert_eq!(out[1].len(), if compact { 1 } else { 4 });
+                if compact {
+                    out[1].compact_history();
+                    assert_eq!(out[1].len(), usize::from(tail == bce));
+                } else {
+                    assert_eq!(out[1][1..], [Cell::default(); 3]);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        rewrap_rows([blank_line(8)].into_iter(), 0, 0, 4, true, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].len(), 0);
+        assert!(!out[0].wrapped);
+    }
+
+    #[test]
+    fn vte_reflow_keeps_exact_retained_suffix_at_small_history_limits() {
+        let setup = |limit| {
+            let mut t = crate::term::Terminal::new(12, 8);
+            t.set_scrollback_limit(limit);
+            let mut p = vte::Parser::new();
+            p.advance(&mut t, "first line 界\r\nsecond long colored\x1b[44m \x1b[0m\r\nlast".as_bytes());
+            p.advance(&mut t, b"\x1b[5;5H\x1b[?1049h\x1b[33malt text");
+            t.resize(2, 4);
+            assert!(t.using_alt);
+            assert!(t.grid.lines.iter().all(|l| l.len() == 4));
+            p.advance(&mut t, b"\x1b[?1049l");
+            assert!(!t.using_alt);
+            let generation = t.grid.reflow_gen;
+            let cursor = (t.grid.cursor.row, t.grid.cursor.col);
+            t.resize(2, 4);
+            assert_eq!(generation, t.grid.reflow_gen);
+            assert_eq!((t.grid.cursor.row, t.grid.cursor.col), cursor);
+            t.grid
+        };
+        let full = setup(100);
+        for limit in [0, 1, 2] {
+            let g = setup(limit);
+            assert_eq!(g.scrollback.len(), limit);
+            assert_eq!((g.cursor.row, g.cursor.col), (full.cursor.row, full.cursor.col));
+            let gs = g.abs_base();
+            let fs = full.abs_base() + (full.total_lines() - g.total_lines()) as u64;
+            for i in 0..g.total_lines() as u64 {
+                assert_eq!(g.line_at_abs(gs + i), full.line_at_abs(fs + i));
+            }
+            let n = g.total_lines() as u64 - 1;
+            for block in [false, true] {
+                assert_eq!(g.selected_text((gs, 0), (gs + n, 3), block),
+                           full.selected_text((fs, 0), (fs + n, 3), block));
+            }
+        }
     }
 
     #[test]
