@@ -1242,11 +1242,7 @@ fn atlas_texture(device: &wgpu::Device, dim: u32, rows: AtlasRows) -> wgpu::Text
         AtlasRows::Color(height) => ("color-glyph-atlas", wgpu::TextureFormat::Rgba8UnormSrgb, height),
         AtlasRows::Mono(height) => ("glyph-atlas", wgpu::TextureFormat::R8Unorm, height),
     };
-    // a growing color texture copies its old rows across on the gpu
-    let copy = match rows {
-        AtlasRows::Color(_) => wgpu::TextureUsages::COPY_SRC,
-        AtlasRows::Mono(_) => wgpu::TextureUsages::empty(),
-    };
+    // a growing texture copies its old rows across on the gpu
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d { width: dim, height, depth_or_array_layers: 1 },
@@ -1254,7 +1250,7 @@ fn atlas_texture(device: &wgpu::Device, dim: u32, rows: AtlasRows) -> wgpu::Text
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | copy,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     })
 }
@@ -1687,8 +1683,8 @@ impl Renderer {
         }
 
         let gpu = build_gpu_resources(&device, &queue, self.atlas.dim, format);
-        // swap in the new device-owned handles; every cpu field (atlas, palette,
-        // tabs, ...) is preserved so the warm glyph cache and ui state survive
+        // swap in the new device-owned handles; every cpu field (fonts, palette,
+        // tabs, ...) is preserved so the ui state survives
         self.surface = Some(surface);
         self.device = device;
         self.queue = queue;
@@ -1713,11 +1709,9 @@ impl Renderer {
         self.icon_sampler = gpu.icon_sampler;
         self.color_sampler = gpu.color_sampler;
         self.atlas_gpu_dim = self.atlas.dim;
-        // re-upload the warm cpu glyph bitmaps onto the fresh textures; color
-        // glyphs kept no cpu copy, so they pack again on their next draw
-        self.atlas.dirty = true;
-        self.atlas.dirty_rect = None;
-        self.atlas.forget_color_glyphs();
+        // the atlas keeps no cpu copy of its glyphs, so they pack again into
+        // the fresh textures on their next draw
+        self.atlas.forget_glyphs();
         self.device_lost.store(false, Ordering::SeqCst);
         log::info!("gpu device recreated");
         Ok(())
@@ -2185,7 +2179,6 @@ impl Renderer {
     pub fn cycle_theme(&mut self) {
         self.theme = self.theme.next();
         self.palette = self.themed_palette();
-        self.atlas.dirty = true;
     }
 
     fn themed_palette(&self) -> Palette {
@@ -2206,7 +2199,6 @@ impl Renderer {
         self.skin = system.as_ref().map_or_else(Skin::aqua, Skin::system);
         self.palette = self.themed_palette();
         self.pane_palettes.clear();
-        self.atlas.dirty = true;
     }
 
     /// install user color overrides (from disk) and rebuild the active palette
@@ -2215,14 +2207,12 @@ impl Renderer {
         self.palette = self.themed_palette();
         // per-profile palettes bake the overrides in too — rebuild on demand
         self.pane_palettes.clear();
-        self.atlas.dirty = true;
     }
 
     pub fn set_theme(&mut self, id: ThemeId) {
         if self.theme != id {
             self.theme = id;
             self.palette = self.themed_palette();
-            self.atlas.dirty = true;
         }
     }
 
@@ -3366,39 +3356,54 @@ impl Renderer {
         Hit::Content
     }
 
-    /// Upload the changed texels directly from the CPU shelf, keeping its stride.
-    fn write_atlas_rect(
+    /// a fresh atlas texture of `rows`; neither shelf keeps a cpu copy, so a
+    /// kept texture takes the old one's glyphs with a gpu copy, submitted
+    /// before this frame's patches are written over it
+    fn replace_atlas_texture(
+        device: &wgpu::Device,
         queue: &wgpu::Queue,
-        texture: &wgpu::Texture,
-        data: &[u8],
+        old: &wgpu::Texture,
         dim: u32,
-        bpp: u32,
-        rect: Option<atlas::DirtyRect>,
-    ) {
-        let pitch = dim * bpp;
-        let rows = data.len() as u32 / pitch;
-        let Some((r, range)) = atlas::DirtyRect::source(rect, dim, rows, bpp) else {
-            return;
-        };
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x: r.x0, y: r.y0, z: 0 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            &data[range],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(pitch),
-                rows_per_image: Some(r.y1 - r.y0),
-            },
-            wgpu::Extent3d {
-                width: r.x1 - r.x0,
-                height: r.y1 - r.y0,
-                depth_or_array_layers: 1,
-            },
-        );
+        rows: AtlasRows,
+        keep: bool,
+    ) -> wgpu::Texture {
+        let fresh = atlas_texture(device, dim, rows);
+        if keep {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("atlas-grow"),
+            });
+            encoder.copy_texture_to_texture(
+                old.as_image_copy(),
+                fresh.as_image_copy(),
+                wgpu::Extent3d {
+                    width: dim,
+                    height: old.height().min(fresh.height()),
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit([encoder.finish()]);
+        }
+        fresh
+    }
+
+    fn write_patches(queue: &wgpu::Queue, texture: &wgpu::Texture, patches: Vec<atlas::Patch>, bpp: u32) {
+        for patch in atlas::join_shelf_runs(patches, bpp as usize) {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: patch.x, y: patch.y, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &patch.pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(patch.w * bpp),
+                    rows_per_image: Some(patch.h),
+                },
+                wgpu::Extent3d { width: patch.w, height: patch.h, depth_or_array_layers: 1 },
+            );
+        }
     }
 
     fn upload_atlas(&mut self) {
@@ -3407,34 +3412,23 @@ impl Renderer {
         // Grow vertically as needed; a repack can release unused rows.
         let mono_rows = self.atlas.mono_texture_rows();
         let color_rows = self.atlas.color_texture_rows();
+        let reset_mono = std::mem::take(&mut self.atlas.mono_reset);
         let reset_color = std::mem::take(&mut self.atlas.color_reset);
-        let resize_mono = dim != self.atlas_gpu_dim || mono_rows != self.atlas_texture.height();
-        let resize_color = dim != self.atlas_gpu_dim || color_rows != self.color_texture.height() || reset_color;
+        let same_dim = dim == self.atlas_gpu_dim;
+        let resize_mono = !same_dim || mono_rows != self.atlas_texture.height() || reset_mono;
+        let resize_color = !same_dim || color_rows != self.color_texture.height() || reset_color;
         if resize_mono || resize_color {
             if resize_mono {
-                self.atlas_texture = atlas_texture(&self.device, dim, AtlasRows::Mono(mono_rows));
+                let (device, queue) = (&self.device, &self.queue);
+                let keep = same_dim && !reset_mono;
+                self.atlas_texture =
+                    Self::replace_atlas_texture(device, queue, &self.atlas_texture, dim, AtlasRows::Mono(mono_rows), keep);
             }
             if resize_color {
-                let fresh = atlas_texture(&self.device, dim, AtlasRows::Color(color_rows));
-                // the color shelf has no cpu mirror, so a taller texture takes
-                // its surviving glyphs from the old one on the gpu; the copy is
-                // submitted before this frame's patches are written over it
-                if !reset_color && dim == self.atlas_gpu_dim {
-                    let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("color-atlas-grow"),
-                    });
-                    encoder.copy_texture_to_texture(
-                        self.color_texture.as_image_copy(),
-                        fresh.as_image_copy(),
-                        wgpu::Extent3d {
-                            width: dim,
-                            height: self.color_texture.height().min(color_rows),
-                            depth_or_array_layers: 1,
-                        },
-                    );
-                    self.queue.submit([encoder.finish()]);
-                }
-                self.color_texture = fresh;
+                let (device, queue) = (&self.device, &self.queue);
+                let keep = same_dim && !reset_color;
+                self.color_texture =
+                    Self::replace_atlas_texture(device, queue, &self.color_texture, dim, AtlasRows::Color(color_rows), keep);
             }
             self.atlas_gpu_dim = dim;
             // The screen uniform also carries the two shelf scales.
@@ -3449,31 +3443,8 @@ impl Renderer {
                 &self.color_sampler,
             );
         }
-        if self.atlas.dirty {
-            let data = &self.atlas.data;
-            let len = data.len().min((dim * mono_rows) as usize);
-            let rect = if resize_mono { None } else { self.atlas.dirty_rect };
-            Self::write_atlas_rect(&self.queue, &self.atlas_texture, &data[..len], dim, 1, rect);
-            self.atlas.dirty = false;
-            self.atlas.dirty_rect = None;
-        }
-        for patch in std::mem::take(&mut self.atlas.color_pending) {
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.color_texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d { x: patch.x, y: patch.y, z: 0 },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &patch.rgba,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(patch.w * 4),
-                    rows_per_image: Some(patch.h),
-                },
-                wgpu::Extent3d { width: patch.w, height: patch.h, depth_or_array_layers: 1 },
-            );
-        }
+        Self::write_patches(&self.queue, &self.atlas_texture, std::mem::take(&mut self.atlas.mono_pending), 1);
+        Self::write_patches(&self.queue, &self.color_texture, std::mem::take(&mut self.atlas.color_pending), 4);
     }
 
     fn push_rect(out: &mut Vec<Instance>, x: f32, y: f32, w: f32, h: f32, rgb: Rgb, alpha: f32) {
@@ -7362,7 +7333,8 @@ impl Renderer {
                 atlas, &palette, out, term, 0.0, 0.0, true, 1.0, 1.0, 2.0, CursorShape::Block, None, None, &[], true, 1.0, ligatures,
             );
             atlas.release_frame_fonts();
-            // the frame's upload takes the packed color pixels
+            // the frame's upload takes the packed pixels
+            drop(std::mem::take(&mut atlas.mono_pending));
             drop(std::mem::take(&mut atlas.color_pending));
         };
         for _ in 0..(iters / 8).max(1) {
@@ -8317,14 +8289,12 @@ mod gpu_tests {
         r.set_content_pt(15.0);
         assert!(r.render_rgba(&[], false, false, true).unwrap() == color);
         assert_eq!(r.color_texture.height(), super::atlas::MIN_COLOR_ROWS);
-        // fresh textures as after a lost device: text re-uploads from its cpu
-        // mirror, color glyphs and images pack again on the next draw
-        r.atlas.dirty = true;
-        r.atlas.dirty_rect = None;
-        r.atlas.forget_color_glyphs();
+        // fresh textures as after a lost device: text, color glyphs and
+        // images pack again on the next draw
+        r.atlas.forget_glyphs();
         r.atlas_gpu_dim = 0;
         assert!(r.render_rgba(&[], false, false, true).unwrap() == color);
-        assert!(r.atlas.color_pending.is_empty());
+        assert!(r.atlas.mono_pending.is_empty() && r.atlas.color_pending.is_empty());
 
         // A 1024-wide image plus padding forces a grow. The full-upload
         // path must now work with a replacement texture and no mono rows.

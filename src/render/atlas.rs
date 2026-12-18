@@ -144,62 +144,14 @@ impl Shelf {
     }
 }
 
-/// one packed color glyph or image waiting for its texture write
-pub(super) struct ColorPatch {
+/// one packed glyph or image waiting for its texture write: coverage bytes
+/// for the mono shelf, rgba for the color shelf, tightly packed
+pub(super) struct Patch {
     pub x: u32,
     pub y: u32,
     pub w: u32,
     pub h: u32,
-    pub rgba: Vec<u8>,
-}
-
-/// Half-open bounds of the glyphs packed since the last texture write.
-/// A dirty shelf with no bounds needs a full refresh (repack/device reset).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct DirtyRect {
-    pub x0: u32,
-    pub y0: u32,
-    pub x1: u32,
-    pub y1: u32,
-}
-
-impl DirtyRect {
-    fn mark(dirty: &mut bool, rect: &mut Option<Self>, x: u32, y: u32, w: u32, h: u32) {
-        if !*dirty {
-            *rect = Some(Self { x0: x, y0: y, x1: x + w, y1: y + h });
-            *dirty = true;
-        } else if let Some(r) = rect {
-            r.x0 = r.x0.min(x);
-            r.y0 = r.y0.min(y);
-            r.x1 = r.x1.max(x + w);
-            r.y1 = r.y1.max(y + h);
-        }
-    }
-
-    /// Keep the full shelf stride between rows but stop the byte slice
-    /// at the last changed texel, not the end of the last row.
-    pub(super) fn source(
-        rect: Option<Self>,
-        dim: u32,
-        rows: u32,
-        bpp: u32,
-    ) -> Option<(Self, std::ops::Range<usize>)> {
-        let mut r = rect.unwrap_or(Self { x0: 0, y0: 0, x1: dim, y1: rows });
-        r.x1 = r.x1.min(dim);
-        r.y1 = r.y1.min(rows);
-        if r.x1 <= r.x0 || r.y1 <= r.y0 {
-            return None;
-        }
-        // Near-full writes gain little from clipping. Keep the contiguous
-        // row copy instead of making the backend repack almost every texel.
-        if r.x1 - r.x0 >= dim - dim / 8 {
-            r.x0 = 0;
-            r.x1 = dim;
-        }
-        let start = ((r.y0 * dim + r.x0) * bpp) as usize;
-        let end = (((r.y1 - 1) * dim + r.x1) * bpp) as usize;
-        Some((r, start..end))
-    }
+    pub pixels: Vec<u8>,
 }
 
 pub struct GlyphAtlas {
@@ -219,17 +171,16 @@ pub struct GlyphAtlas {
     /// the bundled default content family, used when no override is present
     default_family: &'static str,
 
-    /// CPU and GPU mirrors grow by rows. Cached coordinates keep the logical
-    /// square dimension even when a physical texture is shorter.
-    pub data: Vec<u8>,
+    /// textures grow by rows; cached coordinates keep the logical square
+    /// dimension even when a physical texture is shorter
     pub dim: u32,
-    pub dirty: bool,
-    pub(super) dirty_rect: Option<DirtyRect>,
-    /// color glyphs and images packed since the last upload; the RGBA shelf
-    /// keeps no cpu mirror, so these are its only pixels outside the gpu
-    pub(super) color_pending: Vec<ColorPatch>,
-    /// the color texture must be swapped for a cleared one before the
-    /// pending patches land, since a repack left stale pixels in it
+    /// glyphs packed since the last upload; neither shelf keeps a cpu copy,
+    /// so these are their only pixels outside the gpu
+    pub(super) mono_pending: Vec<Patch>,
+    pub(super) color_pending: Vec<Patch>,
+    /// a texture must be swapped for a cleared one before its pending
+    /// patches land, since a repack left stale pixels in it
+    pub(super) mono_reset: bool,
     pub(super) color_reset: bool,
     mono_shelf: Shelf,
     color_shelf: Shelf,
@@ -343,11 +294,10 @@ impl GlyphAtlas {
             advances: [[0.0; ADVANCE_N]; 2],
             advance_px: [0.0; 2],
             default_family: maple,
-            data: Vec::new(),
             dim: 1024,
-            dirty: true,
-            dirty_rect: None,
+            mono_pending: Vec::new(),
             color_pending: Vec::new(),
+            mono_reset: false,
             color_reset: false,
             mono_shelf: Shelf::new(),
             color_shelf: Shelf::new(),
@@ -548,32 +498,31 @@ impl GlyphAtlas {
     pub fn invalidate_missing(&mut self) {
         // A pre-scan cluster may be a partial shape, not just None.
         self.cluster_cache.clear();
-        let before = self.cache.len();
         self.cache.retain(|_, v| v.is_some());
-        if self.cache.len() != before {
-            self.dirty = true;
-            self.dirty_rect = None;
-        }
     }
 
-    fn mark_mono_dirty(&mut self, x: u32, y: u32, w: u32, h: u32) {
-        DirtyRect::mark(&mut self.dirty, &mut self.dirty_rect, x, y, w, h);
+    /// queue `coverage` (`w` x `h`, tightly packed) for the mono texture at x, y
+    fn push_mono(&mut self, x: u32, y: u32, w: u32, h: u32, coverage: Vec<u8>) {
+        debug_assert_eq!(coverage.len(), (w * h) as usize);
+        self.mono_pending.push(Patch { x, y, w, h, pixels: coverage });
     }
 
     /// queue `rgba` (`w` x `h`, tightly packed) for the color texture at x, y
     fn push_color(&mut self, x: u32, y: u32, w: u32, h: u32, rgba: Vec<u8>) {
         debug_assert_eq!(rgba.len(), (w * h * 4) as usize);
-        self.color_pending.push(ColorPatch { x, y, w, h, rgba });
+        self.color_pending.push(Patch { x, y, w, h, pixels: rgba });
     }
 
-    /// drop every color glyph and image so they pack again into a fresh
-    /// texture; the mono shelf keeps its cpu mirror and needs no rebuild
-    pub(super) fn forget_color_glyphs(&mut self) {
-        let mono = |g: &mut Option<AtlasGlyph>| !g.is_some_and(|g| g.color);
-        self.cache.retain(|_, g| mono(g));
-        self.cluster_cache.retain(|_, g| mono(g));
+    /// drop every packed glyph and image so they pack again into fresh
+    /// textures, as after a lost device
+    pub(super) fn forget_glyphs(&mut self) {
+        self.cache.clear();
+        self.icon_cache.clear();
+        self.cluster_cache.clear();
         self.image_cache.clear();
+        self.mono_shelf = Shelf::new();
         self.color_shelf = Shelf::new();
+        self.mono_pending = Vec::new();
         self.color_pending = Vec::new();
     }
 
@@ -615,27 +564,14 @@ impl GlyphAtlas {
         }
     }
 
-    /// Reuse the populated rows on a same-size repack so a full upload also
-    /// clears old pixels. A dimension change replaces both GPU textures, and
-    /// a used color shelf gets a cleared texture of its own.
+    /// a dimension change replaces both gpu textures, and a used shelf gets
+    /// a cleared texture of its own
     fn repack_at(&mut self, dim: u32) {
-        if dim != self.dim {
-            self.data = Vec::new();
-            self.dim = dim;
-        } else {
-            self.data.fill(0);
-        }
+        self.dim = dim;
+        self.mono_reset |= self.mono_shelf != Shelf::new();
         self.color_reset |= self.color_shelf != Shelf::new();
-        self.color_pending = Vec::new();
-        self.cache.clear();
-        self.icon_cache.clear();
-        self.cluster_cache.clear();
-        self.image_cache.clear();
+        self.forget_glyphs();
         self.run_fonts = None;
-        self.mono_shelf = Shelf::new();
-        self.color_shelf = Shelf::new();
-        self.dirty = true;
-        self.dirty_rect = None;
     }
 
     fn measure_all(&mut self) {
@@ -758,12 +694,7 @@ impl GlyphAtlas {
                 Some(p) => p,
                 None => return RasterOutcome::NoSpace,
             };
-            for row in 0..ch {
-                let dst = ((y + row) * self.dim + x) as usize;
-                let src = (row * cw) as usize;
-                self.data[dst..dst + cw as usize].copy_from_slice(&cov[src..src + cw as usize]);
-            }
-            self.mark_mono_dirty(x, y, cw, ch);
+            self.push_mono(x, y, cw, ch, cov);
             let d = self.dim as f32;
             return RasterOutcome::Glyph(AtlasGlyph {
                 uv_min: [x as f32 / d, y as f32 / d],
@@ -834,12 +765,7 @@ impl GlyphAtlas {
         if is_color {
             self.push_color(x, y, w, h, pixels);
         } else {
-            for row in 0..h {
-                let dst = ((y + row) * self.dim + x) as usize;
-                let src = (row * w) as usize;
-                self.data[dst..dst + w as usize].copy_from_slice(&pixels[src..src + w as usize]);
-            }
-            self.mark_mono_dirty(x, y, w, h);
+            self.push_mono(x, y, w, h, pixels);
         }
 
         let d = self.dim as f32;
@@ -1111,12 +1037,7 @@ impl GlyphAtlas {
             Some(p) => p,
             None => return RasterOutcome::NoSpace,
         };
-        for row in 0..ch {
-            let dst = ((y + row) * self.dim + x) as usize;
-            let src = (row * cw) as usize;
-            self.data[dst..dst + cw as usize].copy_from_slice(&canvas[src..src + cw as usize]);
-        }
-        self.mark_mono_dirty(x, y, cw, ch);
+        self.push_mono(x, y, cw, ch, canvas);
         let d = self.dim as f32;
         RasterOutcome::Glyph(AtlasGlyph {
             uv_min: [x as f32 / d, y as f32 / d],
@@ -1265,12 +1186,7 @@ impl GlyphAtlas {
             Some(p) => p,
             None => return RasterOutcome::NoSpace,
         };
-        for row in 0..ch {
-            let dst = ((y + row) * self.dim + x) as usize;
-            let src = (row * cw) as usize;
-            self.data[dst..dst + cw as usize].copy_from_slice(&canvas[src..src + cw as usize]);
-        }
-        self.mark_mono_dirty(x, y, cw, ch);
+        self.push_mono(x, y, cw, ch, canvas);
         let d = self.dim as f32;
         RasterOutcome::Glyph(AtlasGlyph {
             uv_min: [x as f32 / d, y as f32 / d],
@@ -1388,17 +1304,22 @@ impl GlyphAtlas {
         (self.color_shelf.used_rows() + PAD).next_power_of_two().max(MIN_COLOR_ROWS).min(self.dim)
     }
 
+    /// bytes of packed pixels still waiting for the next upload
+    #[cfg(feature = "microbench")]
+    pub fn pending_bytes(&self) -> usize {
+        self.mono_pending.iter().chain(&self.color_pending).map(|p| p.pixels.capacity()).sum()
+    }
+
+    /// the coverage of a packed mono texel that has not been uploaded yet
+    #[cfg(any(test, debug_assertions))]
+    pub fn pending_mono_texel(&self, x: u32, y: u32) -> u8 {
+        pending_texel::<1>(&self.mono_pending, x, y)[0]
+    }
+
     /// the rgba of a packed color texel that has not been uploaded yet
     #[cfg(any(test, debug_assertions))]
     pub fn pending_color_texel(&self, x: u32, y: u32) -> [u8; 4] {
-        self.color_pending
-            .iter()
-            .rev()
-            .find(|p| (p.x..p.x + p.w).contains(&x) && (p.y..p.y + p.h).contains(&y))
-            .map_or([0; 4], |p| {
-                let i = (((y - p.y) * p.w + x - p.x) * 4) as usize;
-                [p.rgba[i], p.rgba[i + 1], p.rgba[i + 2], p.rgba[i + 3]]
-            })
+        pending_texel(&self.color_pending, x, y)
     }
 
     /// a chrome icon as a coverage glyph `size` px square, drawn like any
@@ -1417,12 +1338,7 @@ impl GlyphAtlas {
                 self.alloc_mono(size, size)?
             }
         };
-        for row in 0..size {
-            let dst = ((y + row) * self.dim + x) as usize;
-            let src = (row * size) as usize;
-            self.data[dst..dst + size as usize].copy_from_slice(&pixels[src..src + size as usize]);
-        }
-        self.mark_mono_dirty(x, y, size, size);
+        self.push_mono(x, y, size, size, pixels);
         let d = self.dim as f32;
         let g = AtlasGlyph {
             uv_min: [x as f32 / d, y as f32 / d],
@@ -1438,19 +1354,73 @@ impl GlyphAtlas {
     }
 
     fn alloc_mono(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
-        let pos = self.mono_shelf.alloc(self.dim, w, h)?;
-        // Amortize growth without exceeding the full atlas: the shelf
-        // checks the padded bounds and both dimensions are powers of two.
-        let rows = pos.1 + h + PAD;
-        if rows * self.dim > self.data.len() as u32 {
-            self.data.resize((rows.next_power_of_two() * self.dim) as usize, 0);
-        }
-        Some(pos)
+        self.mono_shelf.alloc(self.dim, w, h)
     }
 
     fn alloc_color(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
         self.color_shelf.alloc(self.dim, w, h)
     }
+}
+
+/// join patches into as few rectangles as the shelves allow, so a frame that
+/// packs many glyphs writes each texture once or twice instead of once per
+/// glyph; a run continues along its shelf row, and down onto fresh rows while
+/// it began at a row's left edge. the gaps it fills are padding and unused
+/// shelf space: shelves only move forward, so no earlier glyph lies there and
+/// the texture already holds zeros
+pub(super) fn join_shelf_runs(patches: Vec<Patch>, bpp: usize) -> Vec<Patch> {
+    let mut joined = Vec::new();
+    let mut run: Vec<Patch> = Vec::new();
+    let mut bottom = 0;
+    for patch in patches.into_iter().filter(|p| p.w > 0 && p.h > 0) {
+        let continues = run.last().is_some_and(|last| {
+            let along = patch.y == last.y && patch.x >= last.x + last.w;
+            let below = run[0].x == PAD && patch.x == PAD && patch.y >= bottom;
+            along || below
+        });
+        if !continues && !run.is_empty() {
+            joined.push(join_run(std::mem::take(&mut run), bpp));
+            bottom = 0;
+        }
+        bottom = bottom.max(patch.y + patch.h);
+        run.push(patch);
+    }
+    if !run.is_empty() {
+        joined.push(join_run(run, bpp));
+    }
+    joined
+}
+
+fn join_run(mut run: Vec<Patch>, bpp: usize) -> Patch {
+    if run.len() == 1 {
+        return run.pop().unwrap();
+    }
+    let (x, y) = (run[0].x, run[0].y);
+    let w = run.iter().map(|p| p.x + p.w).max().unwrap_or(x) - x;
+    let h = run.iter().map(|p| p.y + p.h).max().unwrap_or(y) - y;
+    let stride = w as usize * bpp;
+    let mut pixels = vec![0; stride * h as usize];
+    for p in &run {
+        let len = p.w as usize * bpp;
+        let left = (p.x - x) as usize * bpp;
+        for (row, src) in p.pixels.chunks_exact(len).enumerate() {
+            let at = (p.y - y) as usize * stride + row * stride + left;
+            pixels[at..at + len].copy_from_slice(src);
+        }
+    }
+    Patch { x, y, w, h, pixels }
+}
+
+#[cfg(any(test, debug_assertions))]
+fn pending_texel<const N: usize>(patches: &[Patch], x: u32, y: u32) -> [u8; N] {
+    patches
+        .iter()
+        .rev()
+        .find(|p| (p.x..p.x + p.w).contains(&x) && (p.y..p.y + p.h).contains(&y))
+        .map_or([0; N], |p| {
+            let i = ((y - p.y) * p.w + x - p.x) as usize * N;
+            p.pixels[i..i + N].try_into().unwrap()
+        })
 }
 
 /// outcome of rasterizing one glyph: a packed glyph; a genuinely-empty glyph
@@ -1655,40 +1625,36 @@ mod tests {
         }
     }
 
-    #[test]
-    fn dirty_rect_unions_changes_without_narrowing_a_full_refresh() {
-        let mut dirty = false;
-        let mut bounds = None;
-        DirtyRect::mark(&mut dirty, &mut bounds, 12, 4, 8, 14);
-        assert!(dirty);
-        DirtyRect::mark(&mut dirty, &mut bounds, 25, 2, 4, 7);
-        DirtyRect::mark(&mut dirty, &mut bounds, 1, 21, 12, 6);
-        assert_eq!(bounds, Some(DirtyRect { x0: 1, y0: 2, x1: 29, y1: 27 }));
-
-        bounds = None;
-        DirtyRect::mark(&mut dirty, &mut bounds, 90, 40, 8, 9);
-        assert!(bounds.is_none());
-        assert!(dirty);
+    fn patch(x: u32, y: u32, w: u32, h: u32, bpp: usize, fill: u8) -> Patch {
+        Patch { x, y, w, h, pixels: vec![fill; w as usize * h as usize * bpp] }
     }
 
     #[test]
-    fn dirty_rect_uses_full_stride_and_a_short_final_row() {
-        let bounds = DirtyRect { x0: 3, y0: 2, x1: 9, y1: 5 };
-        let (_, mono) = DirtyRect::source(Some(bounds), 16, 5, 1).unwrap();
-        assert_eq!(mono, 35..73);
-        let (_, color) = DirtyRect::source(Some(bounds), 16, 5, 4).unwrap();
-        assert_eq!(color, 140..292);
+    fn shelf_runs_join_fresh_patches_into_few_writes() {
+        let patches = vec![
+            patch(4, 1, 2, 3, 1, 7),
+            patch(7, 1, 1, 2, 1, 8),
+            patch(9, 1, 0, 4, 1, 0),
+            patch(1, 5, 2, 1, 1, 9),
+            patch(4, 5, 1, 2, 1, 6),
+            patch(1, 8, 1, 1, 1, 5),
+        ];
+        let joined = join_shelf_runs(patches, 1);
+        assert_eq!(joined.len(), 2, "older glyphs left of the first patch keep its row apart");
+        let first = &joined[0];
+        assert_eq!((first.x, first.y, first.w, first.h), (4, 1, 4, 3));
+        assert_eq!(first.pixels, [7, 7, 0, 8, 7, 7, 0, 8, 7, 7, 0, 0]);
+        let rows = &joined[1];
+        assert_eq!((rows.x, rows.y, rows.w, rows.h), (PAD, 5, 4, 4));
+        assert_eq!(rows.pixels, [9, 9, 0, 6, 0, 0, 0, 6, 0, 0, 0, 0, 5, 0, 0, 0]);
 
-        let (clipped, single) = DirtyRect::source(Some(bounds), 16, 3, 1).unwrap();
-        assert_eq!(clipped.y1, 3);
-        assert_eq!(single, 35..41);
-        assert!(DirtyRect::source(Some(bounds), 16, 2, 1).is_none());
-        assert!(DirtyRect::source(None, 16, 0, 4).is_none());
-        assert_eq!(DirtyRect::source(None, 16, 4, 4).unwrap().1, 0..256);
-
-        let wide = DirtyRect { x0: 1, y0: 1, x1: 15, y1: 3 };
-        let (r, range) = DirtyRect::source(Some(wide), 16, 4, 1).unwrap();
-        assert_eq!((r.x0, r.x1, range), (0, 16, 16..48));
+        let alone = join_shelf_runs(vec![patch(3, 2, 2, 1, 4, 5)], 4);
+        assert_eq!((alone[0].x, alone[0].w, alone[0].pixels.len()), (3, 2, 8));
+        let rgba = join_shelf_runs(vec![patch(1, 1, 1, 1, 4, 5), patch(3, 1, 1, 2, 4, 6)], 4);
+        assert_eq!(rgba[0].pixels, [5, 5, 5, 5, 0, 0, 0, 0, 6, 6, 6, 6, 0, 0, 0, 0, 0, 0, 0, 0, 6, 6, 6, 6]);
+        // a repack restarts the shelf behind the last patch, so it can't join
+        let restarted = join_shelf_runs(vec![patch(5, 1, 1, 1, 1, 1), patch(1, 1, 1, 1, 1, 2)], 1);
+        assert_eq!(restarted.len(), 2);
     }
 
     // lone glyphs skip harfrust; the bundled fonts must come out with the
@@ -1831,14 +1797,13 @@ mod tests {
         if !g.color {
             return; // no color emoji font on this machine
         }
-        let dim = atlas.dim as usize;
         let ax = (g.uv_min[0] * atlas.dim as f32).round() as usize;
         let ay = (g.uv_min[1] * atlas.dim as f32).round() as usize;
         let (mut color_alpha, mut alpha_cov) = (0u32, 0u32);
         for gy in 0..g.height as usize {
             for gx in 0..g.width as usize {
                 color_alpha += atlas.pending_color_texel((ax + gx) as u32, (ay + gy) as u32)[3] as u32;
-                alpha_cov += atlas.data.get((ay + gy) * dim + ax + gx).copied().unwrap_or(0) as u32;
+                alpha_cov += atlas.pending_mono_texel((ax + gx) as u32, (ay + gy) as u32) as u32;
             }
         }
         assert!(color_alpha > 0, "color glyph must have non-zero rgba in the color atlas");
@@ -1863,8 +1828,8 @@ mod tests {
                     assert!(!a.shaped_fully);
                 }
             }
-            let color: Vec<_> = a.color_pending.iter().map(|p| (p.x, p.y, p.w, p.h, p.rgba.clone())).collect();
-            (glyphs, a.data.clone(), color)
+            let pending = |patches: &[Patch]| patches.iter().map(|p| (p.x, p.y, p.w, p.h, p.pixels.clone())).collect::<Vec<_>>();
+            (glyphs, pending(&a.mono_pending), pending(&a.color_pending))
         };
         assert!(draw(true) == draw(false));
     }
@@ -1881,7 +1846,7 @@ mod tests {
         assert!(atlas.get_image(1, &rgba, 1, 1).is_some(), "a longer source packs its first texel");
         assert_eq!(atlas.pending_color_texel(PAD, PAD), [1, 2, 3, 255]);
         let patch = &atlas.color_pending[0];
-        assert_eq!((patch.x, patch.y, patch.w, patch.h, patch.rgba.len()), (PAD, PAD, 1, 1, 4));
+        assert_eq!((patch.x, patch.y, patch.w, patch.h, patch.pixels.len()), (PAD, PAD, 1, 1, 4));
         assert!(atlas.get_image(1, &rgba, 1, 1).is_some());
         assert_eq!(atlas.color_pending.len(), 1, "a cached image packs once");
 
@@ -1895,24 +1860,38 @@ mod tests {
         assert!(atlas.get_image(2, &[78; 4 * 5], 1, 5).is_some());
         drop(std::mem::take(&mut atlas.color_pending));
         assert_eq!(atlas.color_pending.capacity(), 0);
-        let mono = atlas.cache.len();
-        atlas.forget_color_glyphs();
-        assert_eq!(atlas.cache.len(), mono, "mono glyphs survive a forget");
+        atlas.forget_glyphs();
         assert!(atlas.get_image(2, &[78; 4 * 5], 1, 5).is_some(), "forgotten images pack again");
         assert_eq!(atlas.pending_color_texel(PAD, PAD + 4), [78; 4]);
     }
 
     #[test]
-    fn growing_mono_rows_preserves_pixels_and_zeroes_padding() {
+    fn mono_pixels_wait_only_until_their_upload() {
         let mut atlas = GlyphAtlas::new(16.0, 13.0, 1.0, None, 1.32);
-        assert_eq!(atlas.alloc_mono(1, 1), Some((PAD, PAD)));
-        let offset = atlas.dim as usize + 1;
-        atlas.data[offset] = 123;
-        let before = atlas.data.len();
-        assert!(atlas.alloc_mono(1, 300).is_some());
-        assert!(atlas.data.len() > before);
-        assert_eq!(atlas.data[offset], 123);
-        assert!(atlas.data[before..].iter().all(|&b| b == 0));
+        let key = GlyphKey { font: FontId::Content, c: 'W', bold: false, italic: false };
+        let g = atlas.get(key).unwrap();
+        let patch = &atlas.mono_pending[0];
+        assert_eq!((patch.x, patch.y), (PAD, PAD));
+        assert_eq!((patch.w as f32, patch.h as f32), (g.width, g.height));
+        assert!(patch.pixels.iter().any(|&a| a > 0));
+        assert_eq!(patch.pixels.len(), (patch.w * patch.h) as usize);
+
+        drop(std::mem::take(&mut atlas.mono_pending));
+        assert_eq!(atlas.get(key), Some(g), "an uploaded glyph stays cached");
+        assert!(atlas.mono_pending.is_empty());
+
+        assert!(!atlas.mono_reset);
+        atlas.repack_at(atlas.dim);
+        assert!(atlas.mono_reset, "stale texels need a cleared texture");
+        atlas.mono_reset = false;
+        atlas.repack_at(atlas.dim);
+        assert!(!atlas.mono_reset, "an unused mono shelf leaves its texture alone");
+
+        atlas.get(key).unwrap();
+        atlas.forget_glyphs();
+        assert!(atlas.mono_pending.is_empty() && atlas.cache.is_empty());
+        assert_eq!(atlas.get(key), Some(g), "forgotten glyphs pack again in the same place");
+        assert_eq!(atlas.mono_pending.len(), 1);
     }
 
     #[test]
@@ -2008,14 +1987,13 @@ mod tests {
         assert!(atlas.alloc_color(30, 40).is_some());
         atlas.repack_at(2048);
         assert_eq!(atlas.dim, 2048);
-        assert!(atlas.data.is_empty() && atlas.color_pending.is_empty());
+        assert!(atlas.mono_pending.is_empty() && atlas.color_pending.is_empty());
         assert_eq!(atlas.mono_shelf, Shelf::new());
         assert_eq!(atlas.color_shelf, Shelf::new());
-        assert!(atlas.dirty && atlas.dirty_rect.is_none(), "grow must flag a full re-upload");
+        assert!(atlas.mono_reset && atlas.color_reset, "used shelves need cleared textures");
         let side = atlas.dim - 2 * PAD;
         assert!(atlas.alloc_mono(side, side).is_some());
         assert!(atlas.alloc_color(side, side).is_some());
-        assert_eq!(atlas.data.len(), 2048 * 2048);
     }
 
     // exhausting the 1024 shelf must grow to 2048 and keep returning real glyphs

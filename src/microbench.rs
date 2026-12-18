@@ -557,10 +557,10 @@ fn mem_benches(filter: &Option<String>) {
                 black_box(atlas.get(GlyphKey { font, c, bold: false, italic: false }));
             }
         }
-        let mirror = atlas.data.capacity();
+        let pending = atlas.pending_bytes();
         println!(
             "{label:<42} {:>12} {:>14}",
-            format!("mirror {}", mirror / 1024),
+            format!("pending {}", pending / 1024),
             (live_bytes() - before) / 1024
         );
     }
@@ -579,10 +579,10 @@ fn mem_benches(filter: &Option<String>) {
         p.advance(&mut term, b"\x1b[1mbold \x1b[3mitalic\x1b[0m e\xcc\x81\xcc\xa3 a\xcc\x88 \xe2\x94\x80\xe2\x94\x82 \xc3\xa9\xc3\xa8\r\n");
         black_box(crate::render::Renderer::bench_draw_grid(&mut atlas, &term, 1, ligatures));
         drop(term);
-        let mirror = atlas.data.capacity();
+        let pending = atlas.pending_bytes();
         println!(
             "{label:<42} {:>12} {:>14}",
-            format!("mirror {}", mirror / 1024),
+            format!("pending {}", pending / 1024),
             (live_bytes() - before) / 1024
         );
     }
@@ -615,10 +615,10 @@ fn mem_benches(filter: &Option<String>) {
         vte::Parser::new().advance(&mut term, text.as_bytes());
         black_box(crate::render::Renderer::bench_draw_grid(&mut atlas, &term, 1, true));
         drop(term);
-        let mirror = atlas.data.capacity();
+        let pending = atlas.pending_bytes();
         println!(
             "{label:<42} {:>12} {:>14}",
-            format!("mirror {}", mirror / 1024),
+            format!("pending {}", pending / 1024),
             (live_bytes() - before) / 1024
         );
     }

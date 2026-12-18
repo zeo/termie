@@ -81,7 +81,6 @@ pub fn render_png(
                     italic: cell.attrs.italic(),
                 })
             {
-                let dim = atlas.dim as usize;
                 let ax = (gl.uv_min[0] * atlas.dim as f32).round() as usize;
                 let ay = (gl.uv_min[1] * atlas.dim as f32).round() as usize;
                 let gw = gl.width as usize;
@@ -108,7 +107,7 @@ pub fn render_png(
                             p[1] = p[1] * (1.0 - a) + srgb_to_lin(texel[1]) * a;
                             p[2] = p[2] * (1.0 - a) + srgb_to_lin(texel[2]) * a;
                         } else {
-                            let a = atlas.data[(ay + gy) * dim + ax + gx] as f32 / 255.0;
+                            let a = atlas.pending_mono_texel((ax + gx) as u32, (ay + gy) as u32) as f32 / 255.0;
                             if a <= 0.0 {
                                 continue;
                             }
