@@ -636,7 +636,7 @@ fn mem_benches(filter: &Option<String>) {
         let before = live_bytes();
         p.advance(&mut term, "build ok \u{1F680} tests \u{2728} done \u{1F389}\r\nuser@host:~$ ".as_bytes());
         black_box(crate::render::Renderer::bench_draw_grid(&mut atlas, &term, 1, true));
-        println!("{label:<42} {:>12} {:>14}", "", (live_bytes() - before) / 1024);
+        println!("{label:<42} {:>12} {:>14}", "", (live_bytes() as isize - before as isize) / 1024);
     }
     // session restore: the saved text of a full pane replayed into a new one
     let label = "mem_session_restore_120c";

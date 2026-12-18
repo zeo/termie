@@ -212,6 +212,9 @@ pub struct GlyphAtlas {
     /// harfrust shaped in `font_system` since the last release, so its face
     /// cache holds lookup tables (about 900 KiB once an emoji has shaped)
     shaped_fully: bool,
+    /// swash scaled a glyph since the last release, so its context holds a
+    /// truetype hinting instance per face and size
+    scaled: bool,
 }
 
 const PAD: u32 = 1;
@@ -313,6 +316,7 @@ impl GlyphAtlas {
             image_repacked_this_frame: false,
             run_fonts: None,
             shaped_fully: false,
+            scaled: false,
         };
 
         atlas.measure_all();
@@ -327,9 +331,13 @@ impl GlyphAtlas {
 
     /// free the lookup tables harfrust built this frame: drop the ligature-run
     /// font system, and rebuild the main one around the same db (face ids and
-    /// fallback order stay) when full shaping ran in it
+    /// fallback order stay) when full shaping ran in it. the swash context goes
+    /// too, since rebuilding a hinting instance costs about 0.04 ms per face
     pub fn release_frame_fonts(&mut self) {
         self.run_fonts = None;
+        if std::mem::take(&mut self.scaled) {
+            self.swash = SwashCache::new();
+        }
         if std::mem::take(&mut self.shaped_fully) {
             let locale = self.font_system.locale().to_string();
             let db = std::mem::take(self.font_system.db_mut());
@@ -851,6 +859,7 @@ impl GlyphAtlas {
             return None;
         }
         let cache_key = glyph.physical((0.0, 0.0), 1.0).cache_key;
+        self.scaled = true;
         // The atlas caches the packed result, so swash's own image cache
         // would only hold a second copy of every glyph for the process life.
         let image = self.swash.get_image_uncached(&mut self.font_system, cache_key)?;
@@ -989,6 +998,7 @@ impl GlyphAtlas {
         if keys.is_empty() {
             return RasterOutcome::Empty;
         }
+        self.scaled = true;
 
         let mut canvas = vec![0u8; (cw * ch) as usize];
         let mut any = false;
@@ -1093,6 +1103,7 @@ impl GlyphAtlas {
         if keys.is_empty() {
             return RasterOutcome::Empty;
         }
+        self.scaled = true;
 
         // an emoji ZWJ sequence the font ligates arrives as one color glyph:
         // pack its RGBA like the per-char color path, so 👨‍👩‍👧 draws as a
@@ -1815,7 +1826,7 @@ mod tests {
     #[test]
     fn released_font_system_shapes_fallbacks_the_same() {
         let text = ["e\u{0301}", "a\u{0308}\u{0323}"];
-        let chars = ['\u{1F680}', '\u{2728}', '\u{4E2D}', '\u{05D0}', '\u{1F389}'];
+        let chars = ['\u{1F680}', 'g', '\u{2728}', '\u{4E2D}', '\u{0416}', '\u{05D0}', '\u{1F389}'];
         let draw = |release: bool| {
             let mut a = GlyphAtlas::new(16.0, 13.0, 1.0, None, 1.32);
             a.load_system_fonts();
@@ -1825,7 +1836,7 @@ mod tests {
                 glyphs.push(a.get(GlyphKey { font: FontId::Content, c, bold: false, italic: false }));
                 if release {
                     a.release_frame_fonts();
-                    assert!(!a.shaped_fully);
+                    assert!(!a.shaped_fully && !a.scaled);
                 }
             }
             let pending = |patches: &[Patch]| patches.iter().map(|p| (p.x, p.y, p.w, p.h, p.pixels.clone())).collect::<Vec<_>>();
