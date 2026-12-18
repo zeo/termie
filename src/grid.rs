@@ -1609,6 +1609,10 @@ impl Grid {
                 // History rows may be compacted; the screen needs full rows.
                 let widen = |mut line: Line| {
                     if line.len() < cols {
+                        // Width is unchanged; don't double the capacity of a
+                        // nearly full compact history row pulled onto the screen.
+                        let needed = cols - line.len();
+                        line.reserve_exact(needed);
                         line.resize(cols, Cell::default());
                     }
                     line
@@ -3217,6 +3221,50 @@ mod tests {
         // the row left on screen is known blank, so painting can skip it
         assert!(g.lines[1].iter().all(|c| *c == Cell::default()));
         assert_eq!(g.lines[1].erased_bg(), Some(Color::DefaultBg));
+    }
+
+    #[test]
+    fn height_growth_widens_compact_history_without_spare_cells() {
+        for (cols, text) in [
+            (16, "a"),
+            (16, ""),
+            (16, "abcdefghijkl"),
+            (16, "\x1b[34;44mabc界e\u{301}ghijk\x1b[0m"),
+            (16, "longer than one physical row, with wrapping"),
+            (1, "界"),
+        ] {
+            let mut t = crate::term::Terminal::new(4, cols);
+            let mut p = vte::Parser::new();
+            for _ in 0..16 {
+                p.advance(&mut t, text.as_bytes());
+                p.advance(&mut t, b"\r\n");
+            }
+            let g = &t.grid;
+            let abs = g.abs_base();
+            let top = g.viewport_to_abs(0);
+            let anchor = (top - 2, 0);
+            let end = (top + 1, cols.saturating_sub(1));
+            let sel = [g.selected_text(anchor, end, false), g.selected_text(anchor, end, true)];
+            let row = g.cursor.row;
+            let col = g.cursor.col;
+            let reflow = g.reflow_gen;
+            for growth in [1, 3, 2] {
+                t.resize(4 + growth, cols);
+                let g = &t.grid;
+                assert_eq!(g.abs_base(), abs);
+                assert_eq!(g.viewport_to_abs(0), top - growth as u64);
+                assert_eq!((g.cursor.row, g.cursor.col), (row + growth, col));
+                assert_eq!(g.reflow_gen, reflow);
+                assert_eq!(g.selected_text(anchor, end, false), sel[0]);
+                assert_eq!(g.selected_text(anchor, end, true), sel[1]);
+                assert!(g.lines[..growth].iter().all(|l| l.len() == cols && l.capacity() == cols));
+                t.resize(4, cols);
+                assert_eq!((t.grid.cursor.row, t.grid.cursor.col), (row, col));
+            }
+        }
+        let mut tiny = crate::term::Terminal::new(0, 0);
+        tiny.resize(2, 0);
+        assert_eq!((tiny.grid.rows, tiny.grid.cols), (2, 1));
     }
 
     #[test]
