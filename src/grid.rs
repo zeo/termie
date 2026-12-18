@@ -1489,7 +1489,7 @@ impl Grid {
         };
         let used = (0..self.total_lines())
             .rev()
-            .find(|&i| !self.line_at_global(i).iter().all(blank))
+            .find(|&i| self.line_at_global(i).materialized_cells().is_some_and(|cells| !cells.iter().all(blank)))
             .map_or(0, |i| i + 1);
         let default = (Color::Default, Color::DefaultBg, Attrs::default());
         let reset = sgr_pen(default.0, default.1, &default.2);
@@ -1498,10 +1498,17 @@ impl Grid {
         let mut out = String::new();
         for i in used.saturating_sub(max_lines)..used {
             let line = self.line_at_global(i);
-            let end = if line.wrapped { line.len() } else { line.iter().rposition(|c| !blank(c)).map_or(0, |e| e + 1) };
+            // Untouched hard rows are default blanks, not owned cell buffers.
+            // Soft wraps still emit their full width, including any padding.
+            let cells = match line.materialized_cells() {
+                Some(cells) => cells,
+                None if line.wrapped => line.cells(),
+                None => &[],
+            };
+            let end = if line.wrapped { cells.len() } else { cells.iter().rposition(|c| !blank(c)).map_or(0, |e| e + 1) };
             let mut style = default;
             pen.clone_from(&reset);
-            for cell in line[..end].iter().filter(|c| c.c != '\0') {
+            for cell in cells[..end].iter().filter(|c| c.c != '\0') {
                 let mut attrs = cell.attrs;
                 attrs.set_hidden(false);
                 // Format once per style run, reusing both buffers across rows.
@@ -2946,6 +2953,60 @@ mod tests {
             start: (start_line, start_col),
             end: (end_line, end_col),
         }
+    }
+
+    #[test]
+    fn vt_snapshot_keeps_untouched_hard_rows_lazy() {
+        let build = || {
+            let mut g = Grid::new(8, 8);
+            let history = Cell { c: 'h', ..Cell::default() };
+            g.push_scrollback(Line::new(vec![history], false));
+            g.push_scrollback(Line::new(Vec::new(), false));
+            g.put_char('A');
+            // Explicit default-colored styled spaces are still trimmed.
+            g.goto(2, 0);
+            g.cursor.attrs.set_italic(true);
+            g.put_char(' ');
+            g.cursor.attrs = Attrs::default();
+            // Non-default background erasures must be serialized.
+            g.goto(3, 0);
+            g.cursor.bg = Color::Indexed(4);
+            g.erase_in_line(2);
+            g.cursor.bg = Color::DefaultBg;
+            // A lazy soft wrap is logical text padding, not a hard blank break.
+            g.lines[4].wrapped = true;
+            g.goto(5, 0);
+            g.set_link(Some("https://example.test/"));
+            g.put_char('中');
+            g.put_char('Z');
+            assert_ne!(g.lines[5][0].link, 0);
+            g.goto(7, 6);
+            g.cursor.attrs.set_inverse(true);
+            g
+        };
+        let mut g = build();
+        let cursor = format!("{:?}", g.cursor);
+        let mut materialized = build();
+        for row in &mut materialized.lines {
+            let _ = row.cells_mut();
+        }
+        for cap in [0, 1, 3, 8, 5000] {
+            assert_eq!(g.to_vt(cap), materialized.to_vt(cap));
+        }
+        let text = g.to_vt(5000);
+        assert!(text.starts_with("h\r\n\r\nA\r\n"));
+        assert!(text.contains("        中Z"));
+        assert!(text.contains("44m"), "nondefault background must survive: {text:?}");
+        assert_eq!(format!("{:?}", g.cursor), cursor);
+        for row in [1, 6, 7] {
+            assert!(g.lines[row].untouched(), "hard row {row} was allocated");
+        }
+        assert!(!g.lines[4].untouched(), "wrapped padding keeps its original path");
+        assert_eq!(g.lines[7].erased_bg(), materialized.lines[7].erased_bg());
+        g.put_char('Q');
+        materialized.put_char('Q');
+        assert_eq!(g.lines, materialized.lines);
+        assert_eq!(g.to_vt(5000), materialized.to_vt(5000));
     }
 
     #[test]
