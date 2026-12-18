@@ -6847,6 +6847,9 @@ impl App {
             self.show_notice("pane is read-only");
             return;
         }
+        if let Some(r) = self.pw.renderer.as_mut() {
+            r.restart_blink();
+        }
         let queued = if let Some(tab) = self.pw.tabs.get_mut(self.pw.active_tab)
             && let Some(root) = tab.root.as_mut()
             && let Some(p) = find_pane_mut(root, pane)
@@ -7488,6 +7491,9 @@ impl App {
             return;
         }
         self.pw.typed = true;
+        if let Some(r) = self.pw.renderer.as_mut() {
+            r.restart_blink();
+        }
         if let Some(tab) = self.pw.tabs.get_mut(self.pw.active_tab)
             && let Some(root) = tab.root.as_mut()
         {
@@ -10243,6 +10249,9 @@ impl App {
             if let Some(ms) = win::caret_blink_ms() {
                 render::motion::set_blink_cycle(ms);
             }
+            if let Some(ms) = win::caret_timeout_ms() {
+                render::motion::set_blink_timeout(ms);
+            }
             let _ = proxy.send_event(UserEvent::OsPrefsRead { text_scale: win::text_scale(), system_colors: win::high_contrast() });
         });
     }
@@ -11420,6 +11429,9 @@ impl App {
                 self.pw.focused = f || self.drive.is_some();
                 if f {
                     self.pw.focused_at = Some(Instant::now());
+                    if let Some(r) = self.pw.renderer.as_mut() {
+                        r.restart_blink();
+                    }
                 }
                 if !f {
                     self.pw.ime_composing = false;
@@ -13958,6 +13970,9 @@ impl ApplicationHandler<UserEvent> for App {
                 self.pw.focused = f || self.drive.is_some();
                 if f {
                     self.pw.focused_at = Some(Instant::now());
+                    if let Some(r) = self.pw.renderer.as_mut() {
+                        r.restart_blink();
+                    }
                 }
                 // losing focus mid-composition must clear the IME flag, or a
                 // missing Disabled/Commit (a real winit-on-Windows gap) would

@@ -41,6 +41,27 @@ pub fn set_blink_cycle(ms: u32) {
     BLINK_MS.store(ms, Ordering::Relaxed);
 }
 
+// the platform's own default for how long a caret keeps blinking after the
+// last keystroke: 5 s on windows, gtk's 10 s elsewhere
+static BLINK_TIMEOUT_MS: AtomicU32 = AtomicU32::new(if cfg!(windows) { 5000 } else { 10_000 });
+
+/// how long the caret keeps blinking after a keystroke or focus, in ms; 0
+/// means it never settles
+pub fn set_blink_timeout(ms: u32) {
+    BLINK_TIMEOUT_MS.store(ms, Ordering::Relaxed);
+}
+
+/// seconds after a blink restart when the cursor settles on, or None when it
+/// blinks forever. the last cycle runs on into its next lit phase, so a fade
+/// in flight always finishes
+pub fn blink_stop(period: f32) -> Option<f32> {
+    stop(BLINK_TIMEOUT_MS.load(Ordering::Relaxed), period)
+}
+
+fn stop(timeout_ms: u32, period: f32) -> Option<f32> {
+    (timeout_ms > 0).then(|| ((timeout_ms as f32 / 1000.0 / period).ceil().max(1.0) + 0.25) * period)
+}
+
 /// the blink period in seconds, or None when the cursor holds steady because
 /// the os turned blinking off or asked for less motion
 pub fn blink_period() -> Option<f32> {
@@ -140,6 +161,18 @@ mod tests {
         assert_eq!(period(1200, false), Some(1.2));
         assert_eq!(period(0, false), None);
         assert_eq!(period(1060, true), None);
+    }
+
+    #[test]
+    fn blink_settles_lit_after_the_timeout() {
+        let at = stop(5000, 1.06).unwrap();
+        assert!((at - 5.565).abs() < 1e-4, "{at}");
+        assert!((stop(10_000, 1.2).unwrap() - 11.1).abs() < 1e-4);
+        assert!((stop(1, 1.06).unwrap() - 1.325).abs() < 1e-4);
+        assert_eq!(stop(0, 1.06), None);
+        // settling lands mid lit phase, where the blink already shows full
+        let p = (at % 1.06) / 1.06;
+        assert!((0.0..0.5).contains(&p), "{p}");
     }
 
     #[test]

@@ -973,6 +973,25 @@ pub fn caret_blink_ms() -> Option<u32> {
     }
 }
 
+/// how long the caret keeps blinking after the last keystroke, in ms; Some(0)
+/// when it never stops, None when unreadable
+#[cfg(windows)]
+pub fn caret_timeout_ms() -> Option<u32> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCARETTIMEOUT, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    let mut ms = 0u32;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCARETTIMEOUT,
+            0,
+            Some(&mut ms as *mut u32 as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    ok.is_ok().then_some(ms)
+}
+
 /// the "text size" slider in accessibility settings, 1.0 to 2.25
 #[cfg(windows)]
 pub fn text_scale() -> f32 {
@@ -1075,6 +1094,16 @@ pub fn caret_blink_ms() -> Option<u32> {
     })
 }
 
+/// gnome's seconds of typing quiet before the text cursor stops blinking,
+/// in ms (read through the settings portal); blocking, so call it off the ui thread
+#[cfg(target_os = "linux")]
+pub fn caret_timeout_ms() -> Option<u32> {
+    gnome_interface(&settings_portal()?, "cursor-blink-timeout", |v| match v {
+        zbus::zvariant::Value::I32(secs) => u32::try_from(*secs).ok().map(|secs| secs.saturating_mul(1000)),
+        _ => None,
+    })
+}
+
 /// the portal's higher-contrast preference; it names no colors, so this
 /// answers with a black scheme. blocking, so call it off the ui thread
 #[cfg(target_os = "linux")]
@@ -1150,6 +1179,11 @@ pub fn reduced_motion() -> bool {
 
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn caret_blink_ms() -> Option<u32> {
+    None
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn caret_timeout_ms() -> Option<u32> {
     None
 }
 

@@ -1030,6 +1030,9 @@ pub struct Renderer {
     transparent: bool,
     opacity: f32,
     start: Instant,
+    /// the cursor blink's clock, restarted by typing and focus so the cursor
+    /// shows lit then and settles once the blink timeout runs out
+    blink_since: Instant,
     /// independent clock for the power-on reveal, restarted the moment the
     /// window is shown so the whole animation plays in view (the gpu-init wait
     /// would otherwise eat most of it before the first visible frame)
@@ -1818,6 +1821,7 @@ impl Renderer {
             transparent,
             opacity: 0.85,
             start: Instant::now(),
+            blink_since: Instant::now(),
             reveal_start: Instant::now(),
             hovered: None,
             hover_since: None,
@@ -2716,12 +2720,26 @@ impl Renderer {
     /// it can sleep until the next one starts. None when the cursor holds steady
     pub fn cursor_wake_ms(&self) -> Option<u64> {
         let period = motion::blink_period()?;
-        let p = (self.start.elapsed().as_secs_f32() % period) / period;
+        let t = self.blink_elapsed()?;
+        let p = (t % period) / period;
         if (0.50..0.62).contains(&p) || p >= 0.88 {
             return Some(16);
         }
         let next = [0.50, 0.88, 1.50].into_iter().find(|&edge| edge > p).unwrap_or(1.50);
-        Some((((next - p) * period * 1000.0) as u64).max(1))
+        let wait = motion::blink_stop(period).map_or((next - p) * period, |stop| ((next - p) * period).min(stop - t));
+        Some(((wait * 1000.0) as u64).max(1))
+    }
+
+    /// seconds into the running blink, or None once it has settled on
+    fn blink_elapsed(&self) -> Option<f32> {
+        let t = self.blink_since.elapsed().as_secs_f32();
+        let stop = motion::blink_period().and_then(motion::blink_stop);
+        stop.is_none_or(|stop| t < stop).then_some(t)
+    }
+
+    /// show the cursor lit and blink again from the start of a cycle
+    pub fn restart_blink(&mut self) {
+        self.blink_since = Instant::now();
     }
 
     /// play the once-ever welcome over the first window's content
@@ -4530,7 +4548,7 @@ impl Renderer {
         // soft blink: the cursor eases out and back in once per period. the raw
         // phase is kept separate so a DECSCUSR blinking-variant cursor can
         // follow the clock even when the configured default is steady
-        let blink_phase = motion::cursor_blink(self.start.elapsed().as_secs_f32());
+        let blink_phase = self.blink_elapsed().map_or(1.0, motion::cursor_blink);
         let blink_on = if self.cursor_blink { blink_phase } else { 1.0 };
         let beam_w = self.beam_w();
 
