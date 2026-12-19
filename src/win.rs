@@ -233,6 +233,111 @@ pub fn watch_system_theme(on_change: impl Fn(Option<bool>) + Send + 'static) {
     });
 }
 
+/// a one-shot watch on the entries of a few directories: `wait` blocks until a
+/// file in one of them is created, written and closed, renamed, deleted or
+/// touched, or a directory itself goes away. arm fresh after every wake
+#[cfg(target_os = "linux")]
+pub struct DirWatch(std::os::fd::OwnedFd);
+
+#[cfg(target_os = "linux")]
+impl DirWatch {
+    /// None when inotify is unavailable or none of `dirs` could be watched
+    pub fn arm(dirs: &[std::path::PathBuf]) -> Option<Self> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+        if fd < 0 {
+            return None;
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        // no IN_MODIFY: a log or session file appended in the same directory
+        // would wake the watcher on every write; a writer that closes still lands
+        let mask = libc::IN_ATTRIB
+            | libc::IN_CLOSE_WRITE
+            | libc::IN_CREATE
+            | libc::IN_DELETE
+            | libc::IN_MOVED_FROM
+            | libc::IN_MOVED_TO
+            | libc::IN_DELETE_SELF
+            | libc::IN_MOVE_SELF
+            | libc::IN_ONLYDIR;
+        let mut watched = false;
+        for dir in dirs {
+            let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+                continue;
+            };
+            watched |= unsafe { libc::inotify_add_watch(fd.as_raw_fd(), path.as_ptr(), mask) } >= 0;
+        }
+        watched.then_some(Self(fd))
+    }
+
+    pub fn wait(self) {
+        use std::os::fd::AsRawFd;
+
+        let mut events = [0u8; 4096];
+        unsafe {
+            libc::read(self.0.as_raw_fd(), events.as_mut_ptr().cast(), events.len());
+        }
+    }
+}
+
+#[cfg(windows)]
+pub struct DirWatch(Vec<windows::Win32::Foundation::HANDLE>);
+
+#[cfg(windows)]
+impl DirWatch {
+    /// None when none of `dirs` could be watched
+    pub fn arm(dirs: &[std::path::PathBuf]) -> Option<Self> {
+        use windows::Win32::Storage::FileSystem::{
+            FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+            FILE_NOTIFY_CHANGE_LAST_WRITE, FindFirstChangeNotificationW,
+        };
+        use windows::core::HSTRING;
+
+        let filter = FILE_NOTIFY_CHANGE_FILE_NAME
+            | FILE_NOTIFY_CHANGE_DIR_NAME
+            | FILE_NOTIFY_CHANGE_ATTRIBUTES
+            | FILE_NOTIFY_CHANGE_LAST_WRITE;
+        let handles: Vec<_> = dirs
+            .iter()
+            .filter_map(|dir| unsafe { FindFirstChangeNotificationW(&HSTRING::from(dir.as_os_str()), false, filter) }.ok())
+            .collect();
+        (!handles.is_empty()).then_some(Self(handles))
+    }
+
+    pub fn wait(self) {
+        use windows::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
+
+        unsafe {
+            WaitForMultipleObjects(&self.0, false, INFINITE);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DirWatch {
+    fn drop(&mut self) {
+        use windows::Win32::Storage::FileSystem::FindCloseChangeNotification;
+
+        for &handle in &self.0 {
+            let _ = unsafe { FindCloseChangeNotification(handle) };
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub struct DirWatch;
+
+#[cfg(not(any(windows, target_os = "linux")))]
+impl DirWatch {
+    pub fn arm(_dirs: &[std::path::PathBuf]) -> Option<Self> {
+        None
+    }
+
+    pub fn wait(self) {}
+}
+
 /// opt the window into the Win11 system backdrop (Mica) so the desktop shows
 /// through the chrome. cosmetic only: on Win10 and early Win11 the attribute
 /// is unknown and the call fails, which is ignored — the window keeps its

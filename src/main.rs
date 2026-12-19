@@ -3775,11 +3775,12 @@ fn is_settings_hot(h: Hot) -> bool {
     common || h == Hot::Mica
 }
 
-/// poll the hand-edited conf files (colors.conf, keybindings.conf) once a
-/// second and post UserConfChanged when either differs — an edit applies live,
-/// no restart. stat-polling keeps it dependency-free; two stats a second is
-/// nothing. the config file is deliberately not watched: the app writes it
-/// itself on every settings change, which would echo straight back here
+/// watch the hand-edited conf files (colors.conf, keybindings.conf) and post
+/// UserConfChanged when either differs, so an edit applies live with no
+/// restart. the thread sleeps on a directory watch between edits and only
+/// falls back to a once-a-second stat poll where no directory can be watched.
+/// the config file is deliberately not watched: the app writes it itself on
+/// every settings change, which would echo straight back here
 fn spawn_conf_watcher(proxy: EventLoopProxy<UserEvent>) {
     let Some(base) = app_dir() else {
         return;
@@ -3792,7 +3793,8 @@ fn spawn_conf_watcher(proxy: EventLoopProxy<UserEvent>) {
         };
         let mut last: Vec<_> = paths.iter().map(stat).collect();
         loop {
-            std::thread::sleep(std::time::Duration::from_secs(1));
+            // arm before comparing so an edit landing in between still wakes the wait
+            let watch = win::DirWatch::arm(&conf_watch_dirs(&paths));
             let cur: Vec<_> = paths.iter().map(stat).collect();
             if cur != last {
                 last = cur;
@@ -3800,8 +3802,32 @@ fn spawn_conf_watcher(proxy: EventLoopProxy<UserEvent>) {
                     return; // event loop is gone
                 }
             }
+            match watch {
+                Some(watch) => {
+                    watch.wait();
+                    // let an editor finish its save (unlink, rename, chmod) before the next look
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                None => std::thread::sleep(std::time::Duration::from_secs(1)),
+            }
         }
     });
+}
+
+/// the directories whose entries decide the conf files' contents: each file's
+/// parent (or its nearest existing ancestor while the directory is missing) and,
+/// for a symlinked file, the parent of its target
+fn conf_watch_dirs(paths: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+    let targets = paths.iter().filter(|p| p.is_symlink()).filter_map(|p| std::fs::canonicalize(p).ok());
+    let mut dirs: Vec<std::path::PathBuf> = paths
+        .iter()
+        .cloned()
+        .chain(targets)
+        .filter_map(|p| p.parent()?.ancestors().find(|d| d.is_dir()).map(std::path::Path::to_path_buf))
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs
 }
 
 #[cfg(not(windows))]
@@ -14733,6 +14759,53 @@ mod tests {
         write_atomic(&path, b"new").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn conf_watch_covers_missing_dirs_and_symlink_targets() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("termie-conf-watch-{}-{nonce}", std::process::id()));
+        let conf = root.join("config").join("termie");
+        let dots = root.join("dots");
+        std::fs::create_dir_all(&dots).unwrap();
+        let paths = [conf.join("colors.conf"), conf.join("keybindings.conf")];
+        assert_eq!(conf_watch_dirs(&paths), std::slice::from_ref(&root));
+        std::fs::create_dir_all(&conf).unwrap();
+        std::fs::write(dots.join("colors.conf"), "bg=#000000\n").unwrap();
+        std::os::unix::fs::symlink(dots.join("colors.conf"), &paths[0]).unwrap();
+        let mut dirs: Vec<_> = conf_watch_dirs(&paths).iter().map(|d| std::fs::canonicalize(d).unwrap()).collect();
+        dirs.sort();
+        let mut expected = [std::fs::canonicalize(&conf).unwrap(), std::fs::canonicalize(&dots).unwrap()];
+        expected.sort();
+        assert_eq!(dirs, expected);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dir_watch_wakes_on_a_rename_into_the_directory() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("termie-dir-watch-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let watch = win::DirWatch::arm(std::slice::from_ref(&dir)).expect("inotify watch");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            watch.wait();
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        std::fs::write(dir.join(".colors.tmp"), "bg=#000000\n").unwrap();
+        std::fs::rename(dir.join(".colors.tmp"), dir.join("colors.conf")).unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).expect("watch woke");
+        waiter.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
