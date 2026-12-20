@@ -1211,6 +1211,16 @@ fn build_atlas_bgl(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     })
 }
 
+/// nothing here draws or dispatches indirectly, so wgpu's indirect-call
+/// validation (on by default in release builds) would only parse and compile
+/// two unused compute shaders and keep them on every device
+fn without_indirect_validation(mut desc: wgpu::InstanceDescriptor) -> wgpu::InstanceDescriptor {
+    if std::env::var_os("WGPU_VALIDATION_INDIRECT_CALL").is_none() {
+        desc.flags.remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
+    }
+    desc
+}
+
 /// A terminal mostly uses small textures and buffers. Avoid reserving
 /// gaming-sized heaps per window, including on device recovery. This is
 /// a hint for pooled blocks, not a limit on images or swapchain size:
@@ -1514,8 +1524,9 @@ impl Renderer {
         // build instance+surface+adapter for a backend set; DX12 is the Windows
         // default (Vulkan is slow under injected overlay layers — OBS/Overwolf)
         let try_init = |backends: wgpu::Backends, force_fallback: bool| -> Result<(wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter)> {
-            let mut desc =
-                wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(display_handle.clone()));
+            let mut desc = without_indirect_validation(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
+                Box::new(display_handle.clone()),
+            ));
             desc.backends = backends;
             #[cfg(target_os = "linux")]
             if _satellite && std::env::var_os("WGPU_VALIDATION").is_none() {
@@ -1641,8 +1652,9 @@ impl Renderer {
                 .display_handle
                 .as_ref()
                 .ok_or_else(|| anyhow!("windowed renderer has no display handle"))?;
-            let mut desc =
-                wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(display_handle.clone()));
+            let mut desc = without_indirect_validation(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
+                Box::new(display_handle.clone()),
+            ));
             desc.backends = backends;
             let instance = wgpu::Instance::new(desc);
             let surface = instance.create_surface(window.clone())?;
@@ -7075,7 +7087,7 @@ impl Renderer {
     #[cfg(any(test, debug_assertions))]
     #[cfg_attr(all(test, not(debug_assertions)), allow(dead_code))]
     pub fn new_headless(width: u32, height: u32, content_pt: f32, chrome_pt: f32, scale: f32) -> Renderer {
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        let mut desc = without_indirect_validation(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         desc.backends = wgpu::Backends::all();
         let instance = wgpu::Instance::new(desc);
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -8207,7 +8219,7 @@ fn gpu_serial() -> std::sync::MutexGuard<'static, ()> {
 fn test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     static DEV: std::sync::OnceLock<Option<(wgpu::Device, wgpu::Queue)>> = std::sync::OnceLock::new();
     DEV.get_or_init(|| {
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        let mut desc = without_indirect_validation(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         desc.backends = wgpu::Backends::all();
         let instance = wgpu::Instance::new(desc);
         let device = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
