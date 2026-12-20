@@ -7091,7 +7091,9 @@ impl App {
                 let selected = p.selected.min(choices.len().saturating_sub(1));
                 // Both the painter and accessibility expose just this window.
                 // Keep absolute indices, but only format shortcuts they can show.
-                let visible = render::palette_window(selected, choices.len());
+                let visible = self.pw.renderer.as_ref().map_or(0..0, |r| {
+                    r.palette_visible_rows(selected, choices.len(), false)
+                });
                 let defaults = default_keybindings();
                 let (items, hints) = choices
                     .into_iter()

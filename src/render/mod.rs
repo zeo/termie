@@ -198,10 +198,42 @@ pub(crate) fn preedit_cell_offset(text: &str, at: usize) -> usize {
         .sum()
 }
 
-/// Absolute rows shared by shortcut formatting, drawing and accessibility.
-pub(crate) fn palette_window(selected: usize, total: usize) -> std::ops::Range<usize> {
-    let first = selected.saturating_sub(8).min(total.saturating_sub(9));
-    first..(first + 9).min(total)
+struct PaletteLayout {
+    top: f32,
+    row_h: f32,
+    bottom_pad: f32,
+    capacity: usize,
+    font_preview: bool,
+}
+
+impl PaletteLayout {
+    fn new(height: f32, title_h: f32, chrome_h: f32, scale: f32, fonts: bool) -> Self {
+        let t = |pt| tokens::px(pt, scale);
+        let bottom_pad = t(tokens::SPACE_S);
+        let row_h = chrome_h + t(tokens::SPACE_M) + t(tokens::SPACE_XS);
+        let preferred_top = (height * 0.15).max(title_h + t(tokens::SPACE_L)).round();
+        // Yield the gap above the picker at the largest text sizes if it
+        // would otherwise push the first result off the bottom.
+        let top = preferred_top.min((height - bottom_pad - 2.0 * row_h).floor().max(title_h));
+        let whole_rows = ((height - top - bottom_pad) / row_h).floor() as usize;
+        // Keep space for the search box and at least one result. In an
+        // especially short font picker, the specimen yields to the results.
+        let font_preview = fonts && whole_rows >= 3;
+        let capacity = whole_rows.saturating_sub(1 + usize::from(font_preview)).clamp(1, 9);
+        Self { top, row_h, bottom_pad, capacity, font_preview }
+    }
+
+    /// Absolute rows shared by shortcut formatting, drawing and accessibility.
+    fn window(&self, selected: usize, total: usize) -> std::ops::Range<usize> {
+        let first = selected
+            .saturating_sub(self.capacity - 1)
+            .min(total.saturating_sub(self.capacity));
+        first..(first + self.capacity).min(total)
+    }
+
+    fn panel_height(&self, results: usize) -> f32 {
+        self.row_h * (results.max(1) as f32 + 1.0 + f32::from(self.font_preview)) + self.bottom_pad
+    }
 }
 
 /// command-palette display state
@@ -5884,6 +5916,20 @@ impl Renderer {
         }
     }
 
+    fn palette_layout(&self, fonts: bool) -> PaletteLayout {
+        PaletteLayout::new(
+            self.config.height as f32,
+            self.title_bar_h,
+            self.atlas.metrics(FontId::Chrome).cell_h,
+            self.scale,
+            fonts,
+        )
+    }
+
+    pub(crate) fn palette_visible_rows(&self, selected: usize, total: usize, fonts: bool) -> std::ops::Range<usize> {
+        self.palette_layout(fonts).window(selected, total)
+    }
+
     /// command-palette overlay: search input + filtered action list with each
     /// row's shortcut on the right
     #[allow(non_snake_case)]
@@ -5893,11 +5939,11 @@ impl Renderer {
             return;
         };
         let query = pv.query.as_str();
-        // window the list around the selection so keyboard nav past the ninth
-        // row scrolls instead of highlighting off-screen (fonts lists easily
-        // exceed nine); clicks map back through `first` to absolute indices
+        // Window around the selection using only the rows that fit. Clicks
+        // still map back through `first` to absolute indices.
         let total = pv.items.len();
-        let visible = palette_window(pv.selected, total);
+        let layout = self.palette_layout(pv.scope == "fonts");
+        let visible = layout.window(pv.selected, total);
         let first = visible.start;
         let items = &pv.items[visible];
         let selected = pv.selected;
@@ -5921,11 +5967,9 @@ impl Renderer {
         Self::push_rect(out, 0.0, 0.0, w, h, INK_0, 0.45);
         let bw = t(tokens::PALETTE_W).min(w - t(tokens::SPACE_2XL) * 2.0);
         let bx = ((w - bw) / 2.0).round();
-        let by = (h * 0.15).max(self.title_bar_h + t(tokens::SPACE_L)).round();
-        let row_h = chrome_h + t(tokens::SPACE_M) + t(tokens::SPACE_XS);
-        let font_preview = scope == "fonts";
-        let rows = items.len().max(1) as f32 + 1.0 + f32::from(font_preview);
-        let bh = row_h * rows + t(tokens::SPACE_S);
+        let by = layout.top;
+        let row_h = layout.row_h;
+        let bh = layout.panel_height(items.len());
         // remember the box + row pitch + window offset so clicks can land on
         // entries and resolve to absolute list indices
         self.palette_geom = Some(((bx, by, bw, bh), row_h, items.len(), first));
@@ -5985,7 +6029,7 @@ impl Renderer {
                 let _ = Self::draw_text(&mut self.atlas, out, FontId::Small, bx + bw - pad - hint_w, hy, hint, hc, 1.0, small_track);
             }
         }
-        if font_preview {
+        if layout.font_preview {
             let py = by + row_h * (items.len().max(1) as f32 + 1.0) + t(tokens::SPACE_XS);
             Self::push_rect(out, bx + hair, py, bw - hair * 2.0, hair, RULE_2, 0.7);
             let sample = "Aa  0O  1l  {} []  -> !=";
@@ -6317,7 +6361,7 @@ impl Renderer {
         }
         if let Some(pv) = self.palette_view.as_ref() {
             let total = pv.items.len();
-            let visible = palette_window(pv.selected, total);
+            let visible = self.palette_visible_rows(pv.selected, total, pv.scope == "fonts");
             let first = visible.start;
             let geom = self.palette_geom;
             let gap = tokens::px(tokens::SPACE_XS, self.scale);
@@ -7413,16 +7457,42 @@ mod tests {
 
     #[test]
     fn palette_window_keeps_absolute_indices_across_page_changes() {
-        use super::palette_window;
-
-        assert_eq!(palette_window(0, 0), 0..0);
-        assert_eq!(palette_window(8, 24), 0..9);
-        assert_eq!(palette_window(9, 24), 1..10);
-        assert_eq!(palette_window(15, 24), 7..16);
-        assert_eq!(palette_window(23, 24), 15..24);
+        let layout = super::PaletteLayout::new(900.0, 38.0, 16.0, 1.0, false);
+        assert_eq!(layout.window(0, 0), 0..0);
+        assert_eq!(layout.window(8, 24), 0..9);
+        assert_eq!(layout.window(9, 24), 1..10);
+        assert_eq!(layout.window(15, 24), 7..16);
+        assert_eq!(layout.window(23, 24), 15..24);
         // Filtering can leave a selection past the shortened end.
-        assert_eq!(palette_window(23, 10), 1..10);
-        assert_eq!(palette_window(usize::MAX, 4), 0..4);
+        assert_eq!(layout.window(23, 10), 1..10);
+        assert_eq!(layout.window(usize::MAX, 4), 0..4);
+    }
+
+    #[test]
+    fn short_palette_keeps_the_selected_result_above_the_window_edge() {
+        let (height, title_h, chrome_h, scale) = (380.0, 76.0, 30.0, 2.0);
+        let commands = super::PaletteLayout::new(height, title_h, chrome_h, scale, false);
+        let fonts = super::PaletteLayout::new(height, title_h, chrome_h, scale, true);
+        assert_eq!(commands.window(10, 20), 8..11);
+        assert_eq!(fonts.window(10, 20), 9..11);
+        assert!(fonts.font_preview);
+        for layout in [commands, fonts] {
+            for selected in 0..20 {
+                let rows = layout.window(selected, 20);
+                assert!(rows.contains(&selected));
+                assert!(layout.top + layout.panel_height(rows.len()) <= height);
+            }
+        }
+    }
+
+    #[test]
+    fn font_specimen_yields_when_only_one_result_fits() {
+        let height = 380.0;
+        let layout = super::PaletteLayout::new(height, 114.0, 52.0, 3.0, true);
+        assert!(layout.top < 114.0 + 48.0);
+        assert!(!layout.font_preview);
+        assert_eq!(layout.window(15, 20), 15..16);
+        assert!(layout.top + layout.panel_height(1) <= height);
     }
 
     #[test]
