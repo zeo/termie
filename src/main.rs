@@ -3388,6 +3388,7 @@ fn pump_bytes(pane: &mut Pane, bytes: &[u8]) {
         }
     }
     pane.term.grid.release_cleared_rows();
+    pane.term.grid.repack_history();
 }
 
 /// apply a kitty graphics command to a pane's terminal: store/decode images,
@@ -6991,6 +6992,9 @@ impl App {
 
     /// render one frame: window title + every visible pane
     fn paint(&mut self) {
+        for root in self.pw.tabs.iter_mut().filter_map(|tab| tab.root.as_mut()) {
+            each_pane_mut(root, &mut |p| p.term.grid.repack_history());
+        }
         // a minimized or zero-area window has no real surface to present to;
         // painting it anyway lets the compositor keep a stretched/stale frame
         // that flashes huge and blurry on restore/alt-tab. skip the frame and
