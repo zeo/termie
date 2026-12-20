@@ -390,6 +390,12 @@ impl Pane {
             )
     }
 
+    /// Restarting the shell replaces its process, not the pane's input mode.
+    fn install_restarted_shell(&mut self, mut replacement: Pane) {
+        replacement.read_only = self.read_only;
+        *self = replacement;
+    }
+
     fn write_user_input(&mut self, bytes: &[u8]) -> bool {
         self.write_user_input_bytes(Cow::Borrowed(bytes))
     }
@@ -9907,7 +9913,7 @@ impl App {
             return;
         };
         // dropping the old pane kills its shell; its exit event finds no pane
-        *slot = pane;
+        slot.install_restarted_shell(pane);
         tab.focused = new_id;
         if tab.zoom == Some(id) {
             tab.zoom = Some(new_id);
@@ -16241,6 +16247,17 @@ mod tests {
     }
     fn leaf(id: usize) -> Node {
         Node::Leaf(tp(id))
+    }
+
+    #[test]
+    fn shell_restart_keeps_pane_input_mode() {
+        for read_only in [false, true] {
+            let mut pane = tp(1);
+            pane.read_only = read_only;
+            pane.install_restarted_shell(tp(2));
+            assert_eq!(pane.id, 2);
+            assert_eq!(pane.read_only, read_only);
+        }
     }
 
     #[test]
