@@ -124,7 +124,14 @@ type Rect = (f32, f32, f32, f32);
 /// read at most `limit` bytes as text, dropping a utf-8 bom; a stray invalid
 /// byte (an ansi-encoded path) becomes U+FFFD instead of discarding the file
 fn read_text(reader: impl Read, limit: usize) -> Option<String> {
+    read_text_with_hint(reader, limit, 0)
+}
+
+fn read_text_with_hint(reader: impl Read, limit: usize, size_hint: usize) -> Option<String> {
     let mut bytes = Vec::new();
+    // A hint is never an authority: keep the actual read bounded and allow
+    // short or growing files. Fall back to the usual growth if reserving fails.
+    let _ = bytes.try_reserve_exact(size_hint.min(limit));
     reader.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() > limit {
         return None;
@@ -142,6 +149,16 @@ fn read_text(reader: impl Read, limit: usize) -> Option<String> {
 
 fn read_text_file(path: &Path, limit: usize) -> Option<String> {
     read_text(std::fs::File::open(path).ok()?, limit)
+}
+
+/// Session histories can be several MiB. A regular file's length lets us
+/// read directly into its final allocation instead of repeatedly doubling it.
+/// Tiny config reads keep their original path without an extra metadata call.
+fn read_saved_history(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let size_hint = file.metadata().ok().filter(|m| m.is_file())
+        .map_or(0, |m| m.len().min(MAX_BUFFER_BYTES as u64) as usize);
+    read_text_with_hint(file, MAX_BUFFER_BYTES, size_hint)
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -10519,7 +10536,7 @@ impl App {
                 let mut panes = Vec::new();
                 leaves_mut(&mut root, &mut panes);
                 for (pane, name) in panes.into_iter().zip(&tab.buffers).filter(|(_, n)| !n.is_empty()) {
-                    if let Some(saved) = read_text_file(&dir.join(name), MAX_BUFFER_BYTES) {
+                    if let Some(saved) = read_saved_history(&dir.join(name)) {
                         restore_buffer(pane, &saved);
                     }
                 }
@@ -14847,6 +14864,23 @@ mod tests {
     fn text_reader_refuses_the_first_byte_over_limit() {
         assert_eq!(read_text(std::io::Cursor::new(b"abc"), 3), Some("abc".to_string()));
         assert_eq!(read_text(std::io::Cursor::new(b"abcd"), 3), None);
+    }
+
+    #[test]
+    fn history_size_hint_never_changes_read_limits_or_text() {
+        let cases: &[(&[u8], usize)] = &[
+            (b"", 0), (b"abc", 3), (b"abcd", 3), (b"short", 16),
+            (b"\xef\xbb\xbfhi\xff\n", 12), (b"\x1b[31mlog\x1b[0m\r\n", 32),
+        ];
+        for &(bytes, limit) in cases {
+            for hint in [0, 1, bytes.len(), limit, usize::MAX] {
+                assert_eq!(
+                    read_text_with_hint(std::io::Cursor::new(bytes), limit, hint),
+                    read_text(std::io::Cursor::new(bytes), limit),
+                    "bytes={bytes:?}, limit={limit}, hint={hint}",
+                );
+            }
+        }
     }
 
     #[test]
