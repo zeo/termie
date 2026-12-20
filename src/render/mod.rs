@@ -198,6 +198,13 @@ pub(crate) fn preedit_cell_offset(text: &str, at: usize) -> usize {
         .sum()
 }
 
+/// A narrow window takes priority over the menu's preferred minimum width.
+fn pane_menu_width(natural: f32, viewport: f32, scale: f32) -> f32 {
+    let t = |pt| tokens::px(pt, scale);
+    let limit = t(tokens::MENU_MAX_W).min(viewport - t(tokens::SPACE_S) * 2.0).max(0.0);
+    natural.clamp(t(tokens::MENU_W).min(limit), limit).round()
+}
+
 struct PaletteLayout {
     top: f32,
     row_h: f32,
@@ -2885,7 +2892,7 @@ impl Renderer {
         let swatch = if !v.accents.is_empty() { t(tokens::SPACE_M) + t(tokens::SPACE_S) } else { 0.0 };
         let w = self.config.width as f32;
         let h = self.config.height as f32;
-        let mw = (widest + swatch + t(tokens::SPACE_M) * 2.0 + pad * 2.0).clamp(t(tokens::MENU_W), t(tokens::MENU_MAX_W).min(w - t(tokens::SPACE_S) * 2.0)).round();
+        let mw = pane_menu_width(widest + swatch + t(tokens::SPACE_M) * 2.0 + pad * 2.0, w, self.scale);
         let mh = row_h * items.len() as f32 + pad * 2.0;
         let edge = t(tokens::SPACE_XS);
         let bx = mx.min(w - mw - edge).max(edge).round();
@@ -7454,6 +7461,19 @@ mod tests {
         clip_image_v, CursorShape, FontId, GlyphAtlas, Instance, LinkPreview, Palette, Renderer,
         Terminal, ThemeId,
     };
+
+    #[test]
+    fn context_menu_width_fits_the_window_before_enforcing_preferred_size() {
+        let width = super::pane_menu_width;
+        assert_eq!(width(100.0, 900.0, 1.0), 196.0);
+        assert_eq!(width(240.0, 900.0, 1.0), 240.0);
+        assert_eq!(width(600.0, 900.0, 1.0), 360.0);
+        // The smallest supported window can be narrower than the menu's
+        // preferred minimum when the accessibility scale reaches 300%.
+        assert_eq!(width(300.0, 560.0, 3.0), 512.0);
+        assert_eq!(width(1300.0, 560.0, 3.0), 512.0);
+        assert_eq!(width(300.0, 0.0, 3.0), 0.0);
+    }
 
     #[test]
     fn palette_window_keeps_absolute_indices_across_page_changes() {
