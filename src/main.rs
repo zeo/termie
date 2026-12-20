@@ -458,7 +458,8 @@ enum Node {
 }
 
 struct Tab {
-    a11y_id: usize,
+    /// Stable tab identity, independent of the panes that move through it.
+    id: usize,
     focused: usize, // pane id
     root: Option<Node>,
     /// when set, that leaf pane fills the whole content area (tmux-style zoom),
@@ -474,9 +475,15 @@ struct Tab {
     color: Option<u8>,
 }
 
+fn next_tab_id() -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 fn tab_from_pane(pane: Pane) -> Tab {
     Tab {
-        a11y_id: pane.id,
+        id: next_tab_id(),
         focused: pane.id,
         root: Some(Node::Leaf(pane)),
         zoom: None,
@@ -1247,7 +1254,7 @@ enum ConfirmAction {
 
 /// tab-rename text field overlay: which tab is being renamed + the current input
 struct RenameState {
-    tab: usize,
+    tab_id: usize,
     buf: String,
 }
 
@@ -5485,7 +5492,7 @@ impl App {
     fn install_first_tab(&mut self, pane: Pane) {
         let fid = pane.id;
         self.pw.tabs.push(Tab {
-            a11y_id: fid,
+            id: next_tab_id(),
             focused: fid,
             root: Some(Node::Leaf(pane)),
             zoom: None,
@@ -6056,11 +6063,20 @@ impl App {
         } else if let Some(rs) = self.pw.rename.take()
             && accept
         {
-            let name = rs.buf.trim().to_string();
-            if let Some(tab) = self.pw.tabs.get_mut(rs.tab) {
-                tab.title = (!name.is_empty()).then_some(name);
+            if let Some(tab) = self.pw.tabs.iter_mut().find(|tab| tab.id == rs.tab_id) {
+                let name = rs.buf.trim();
+                tab.title = (!name.is_empty()).then(|| name.to_owned());
+                self.sync_tabs();
+            } else {
+                self.show_notice("tab is no longer in this window");
             }
-            self.sync_tabs();
+        }
+    }
+
+    fn begin_tab_rename(&mut self, index: usize) {
+        if let Some(tab) = self.pw.tabs.get(index) {
+            self.pw.rename = Some(RenameState { tab_id: tab.id, buf: tab.title.clone().unwrap_or_default() });
+            self.redraw();
         }
     }
 
@@ -7415,7 +7431,7 @@ impl App {
             .into_iter()
             .filter_map(|(index, bounds)| {
                 self.pw.tabs.get(index).map(|tab| a11y::TabInfo {
-                    id: tab.a11y_id as u64,
+                    id: tab.id as u64,
                     label: tab_spoken(tab),
                     selected: index == self.pw.active_tab,
                     bounds: rect(bounds),
@@ -7477,7 +7493,7 @@ impl App {
 
     fn a11y_target(&self, hot: Hot) -> Option<a11y::Target> {
         Some(match hot {
-            Hot::Tab(index) => a11y::Target::Tab(self.pw.tabs.get(index)?.a11y_id as u64),
+            Hot::Tab(index) => a11y::Target::Tab(self.pw.tabs.get(index)?.id as u64),
             Hot::NewTab => a11y::Target::NewTab,
             Hot::NewTabMenu => a11y::Target::NewTabMenu,
             Hot::SplitV => a11y::Target::SplitVertical,
@@ -7500,7 +7516,7 @@ impl App {
         };
         let hot = match target {
             a11y::Target::Tab(id) => {
-                let Some(index) = self.pw.tabs.iter().position(|tab| tab.a11y_id as u64 == id) else {
+                let Some(index) = self.pw.tabs.iter().position(|tab| tab.id as u64 == id) else {
                     return;
                 };
                 Hot::Tab(index)
@@ -7902,7 +7918,7 @@ impl App {
         let pane = self.spawn_handoff_pane(h, cols, rows);
         let fid = pane.id;
         self.pw.tabs.push(Tab {
-            a11y_id: fid,
+            id: next_tab_id(),
             focused: fid,
             root: Some(Node::Leaf(pane)),
             zoom: None,
@@ -7956,7 +7972,7 @@ impl App {
             let before = self.focus_identity();
             let fid = pane.id;
             self.pw.tabs.push(Tab {
-                a11y_id: fid,
+                id: next_tab_id(),
                 focused: fid,
                 root: Some(Node::Leaf(pane)),
                 zoom: None,
@@ -8445,13 +8461,7 @@ impl App {
             PaletteAction::ToggleReadOnly => self.toggle_read_only(),
             PaletteAction::SwapPane(dx, dy) => self.swap_focused_pane(dx.into(), dy.into()),
             PaletteAction::ToggleFullscreen => self.toggle_fullscreen(),
-            PaletteAction::RenameTab => {
-                if let Some(tab) = self.pw.tabs.get(self.pw.active_tab) {
-                    let buf = tab.title.clone().unwrap_or_default();
-                    self.pw.rename = Some(RenameState { tab: self.pw.active_tab, buf });
-                    self.redraw();
-                }
-            }
+            PaletteAction::RenameTab => self.begin_tab_rename(self.pw.active_tab),
             PaletteAction::SelectTab(n) => self.switch_tab(n),
             PaletteAction::SetTabColor(i) => {
                 if let Some(tab) = self.pw.tabs.get_mut(self.pw.active_tab) {
@@ -10572,7 +10582,7 @@ impl App {
                 active = Some((distance, self.pw.tabs.len()));
             }
             self.pw.tabs.push(Tab {
-                a11y_id: focused,
+                id: next_tab_id(),
                 focused,
                 root: Some(root),
                 zoom: None,
@@ -10968,13 +10978,7 @@ impl App {
                 _ => {}
             },
             MenuTarget::Tab(i) => match idx {
-                0 => {
-                    if let Some(tab) = self.pw.tabs.get(i) {
-                        let buf = tab.title.clone().unwrap_or_default();
-                        self.pw.rename = Some(RenameState { tab: i, buf });
-                        self.redraw();
-                    }
-                }
+                0 => self.begin_tab_rename(i),
                 1 => {
                     // duplicate: clone the clicked tab's focused pane cwd + shell
                     let ctx = self.pw.tabs.get(i).and_then(|t| {
@@ -11552,7 +11556,7 @@ impl App {
         let before = self.focus_identity();
         let fid = pane.id;
         self.pw.tabs.push(Tab {
-            a11y_id: fid,
+            id: next_tab_id(),
             focused: fid,
             root: Some(Node::Leaf(pane)),
             zoom: None,
@@ -16002,6 +16006,17 @@ mod tests {
         rects.clear();
         trim_find_rects(&mut rects);
         assert_eq!(rects.capacity(), 0);
+    }
+
+    #[test]
+    fn tab_identity_does_not_follow_a_pane_transferred_out_of_it() {
+        let mut original = tab_from_pane(tp(7));
+        let Some(Node::Leaf(moved)) = original.root.replace(Node::Leaf(tp(8))) else {
+            panic!("expected a leaf pane");
+        };
+        let other = tab_from_pane(moved);
+        assert_ne!(original.id, other.id);
+        assert_eq!(other.focused, 7);
     }
 
     #[test]
