@@ -4479,9 +4479,13 @@ fn pane_window_counts<'a>(
 
 /// a window's tabs for the session file; with `buffers` set each pane's history
 /// is written there too and named on its tab
-fn append_session_tabs(window: &PaneWindow, tabs: &mut Vec<session::TabSnap>, buffers: Option<&Path>) {
+fn append_session_tabs(
+    window: &PaneWindow,
+    tabs: &mut Vec<session::TabSnap>,
+    mut buffers: Option<&mut session::StagedBuffers<'_>>,
+) -> std::io::Result<()> {
     if window.session_ephemeral {
-        return;
+        return Ok(());
     }
     for tab in &window.tabs {
         let Some(node) = tab.root.as_ref() else {
@@ -4491,8 +4495,14 @@ fn append_session_tabs(window: &PaneWindow, tabs: &mut Vec<session::TabSnap>, bu
         let root = node_to_snap(node, &mut leaf_ids);
         let focused_leaf = leaf_ids.iter().position(|&id| id == tab.focused).unwrap_or(0);
         let mut names = Vec::new();
-        if let Some(dir) = buffers {
-            each_pane(node, &mut |p| names.push(save_buffer(dir, p).unwrap_or_default()));
+        if let Some(staged) = buffers.as_deref_mut() {
+            let mut result = Ok(());
+            each_pane(node, &mut |pane| {
+                if result.is_ok() {
+                    result = save_buffer(staged, pane).map(|name| names.push(name.unwrap_or_default()));
+                }
+            });
+            result?;
         }
         tabs.push(session::TabSnap {
             focused_leaf,
@@ -4502,23 +4512,22 @@ fn append_session_tabs(window: &PaneWindow, tabs: &mut Vec<session::TabSnap>, bu
             buffers: names,
         });
     }
+    Ok(())
 }
 
 /// write a pane's history for the next launch and return the file name. the
 /// alt screen belongs to a running program and is never saved
-fn save_buffer(dir: &Path, pane: &Pane) -> Option<String> {
+fn save_buffer(staged: &mut session::StagedBuffers<'_>, pane: &Pane) -> std::io::Result<Option<String>> {
     if pane.term.using_alt {
-        return None;
+        return Ok(None);
     }
     let text = pane.term.grid.to_vt_tail(MAX_RESTORED_LINES, MAX_BUFFER_BYTES);
     // every line starts from a reset pen, so cutting at a line break stays valid
     let text = saved_buffer_tail(&text, MAX_BUFFER_BYTES);
     if text.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let name = format!("{}.vt", pane.id);
-    std::fs::write(dir.join(&name), text).ok()?;
-    Some(name)
+    staged.write(text.as_bytes()).map(Some)
 }
 
 fn saved_buffer_tail(text: &str, max_bytes: usize) -> &str {
@@ -4869,8 +4878,8 @@ struct App {
     update_checked: bool,
     /// set when this window was launched into a specific folder or command (the
     /// address bar, a `--cwd` context-menu verb, or `-- command`); such an
-    /// ad-hoc window must never overwrite the saved session, so writes are
-    /// suppressed while it's set
+    /// ad-hoc window must never overwrite the saved session. A partial saved
+    /// session restore also suppresses writes to preserve the original.
     session_ephemeral: bool,
     /// running plugin processes (out-of-process, supervised); spawned deferred
     /// after the window is shown so disabled/no plugins cost nothing at boot
@@ -5305,6 +5314,7 @@ impl App {
         #[cfg(not(windows))]
         let adopted = false;
         let mut more_windows = None;
+        let mut restored_all = true;
         if adopted {
             // tab one is the handed-off console session
         } else if !self.cli.tabs.is_empty() {
@@ -5326,7 +5336,7 @@ impl App {
             // if nothing restores, the warm pool below installs a single shell
             let mut windows = sf.windows.into_iter();
             if let Some(first) = windows.next() {
-                self.restore_session(first);
+                restored_all = self.restore_session(first);
             }
             more_windows = Some(windows.collect::<Vec<_>>());
         }
@@ -5356,19 +5366,19 @@ impl App {
         window.request_redraw();
         if let Some(windows) = more_windows {
             for snap in windows {
-                self.open_restored_window(event_loop, snap);
+                restored_all &= self.open_restored_window(event_loop, snap);
             }
+            self.session_ephemeral |= !restored_all;
             window.focus_window();
-            // the saved histories are played back; the next clean exit writes fresh ones
-            if let Some(dir) = buffers_dir() {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
         // surface any keybindings.conf parse errors now that the status bar exists
         if self.kb_ignored > 0 {
             let noun = if self.kb_ignored == 1 { "line" } else { "lines" };
             let msg = format!("keybindings.conf: {} {noun} ignored", self.kb_ignored);
             self.show_error(&msg);
+        }
+        if !restored_all {
+            self.show_error("session partly restored; saving paused to keep the original layout and scrollback");
         }
         // refresh the launcher's shell actions and keep the default-terminal
         // registration pointed at this exe, both off the startup render path
@@ -9436,7 +9446,7 @@ impl App {
             };
             let add = move |app: &mut Self| {
                 let first = app.pw.tabs.len();
-                app.restore_session(session::WindowSnap { active_tab: first + cli.active_tab, tabs, bounds: None });
+                app.restore_session(session::WindowSnap { active_tab: cli.active_tab, tabs, bounds: None });
                 if app.pw.tabs.len() == first {
                     app.show_error("couldn't start the requested shell");
                 } else if let Some(window) = app.pw.window.as_ref() {
@@ -10385,26 +10395,30 @@ impl App {
 
     /// build a snapshot of every live window, tab and split tree for
     /// persistence, the main window first; `buffers` also saves pane histories
-    fn session_snapshot(&self, buffers: Option<&Path>) -> session::SessionFile {
+    fn session_snapshot(
+        &self,
+        mut buffers: Option<&mut session::StagedBuffers<'_>>,
+    ) -> std::io::Result<session::SessionFile> {
         let main = self.main_pw();
         let satellites =
             self.satellites.iter().enumerate().map(|(i, s)| if self.cur_sat == Some(i) { &self.pw } else { s });
-        let windows = std::iter::once(main)
-            .chain(satellites)
-            .filter_map(|pw| {
-                let mut tabs = Vec::new();
-                append_session_tabs(pw, &mut tabs, buffers);
-                // a minimized main window reports zero size, so it falls back to
-                // the last good bounds instead of resetting placement next launch
-                let bounds = if std::ptr::eq(pw, main) {
-                    self.live_window_bounds().or_else(|| self.last_window_bounds.clone())
-                } else {
-                    pw.window.as_deref().and_then(|w| window_bounds(w, None))
-                };
-                (!tabs.is_empty()).then_some(session::WindowSnap { active_tab: pw.active_tab, tabs, bounds })
-            })
-            .collect();
-        session::SessionFile { windows }
+        let mut windows = Vec::new();
+        for pw in std::iter::once(main).chain(satellites) {
+            let mut tabs = Vec::new();
+            append_session_tabs(pw, &mut tabs, buffers.as_deref_mut())?;
+            if tabs.is_empty() {
+                continue;
+            }
+            // a minimized main window reports zero size, so it falls back to
+            // the last good bounds instead of resetting placement next launch
+            let bounds = if std::ptr::eq(pw, main) {
+                self.live_window_bounds().or_else(|| self.last_window_bounds.clone())
+            } else {
+                pw.window.as_deref().and_then(|w| window_bounds(w, None))
+            };
+            windows.push(session::WindowSnap { active_tab: pw.active_tab, tabs, bounds });
+        }
+        Ok(session::SessionFile { windows })
     }
 
     /// the main window's current bounds, or None while minimized/degenerate
@@ -10413,12 +10427,12 @@ impl App {
     }
 
     /// reopen a saved window beside the main one at its saved bounds
-    fn open_restored_window(&mut self, event_loop: &ActiveEventLoop, snap: session::WindowSnap) {
+    fn open_restored_window(&mut self, event_loop: &ActiveEventLoop, snap: session::WindowSnap) -> bool {
         let monitors = monitor_rects(event_loop);
         let placement = snap.bounds.as_ref().map(|b| clamp_window_bounds(&monitors, (b.x, b.y, b.width, b.height)));
         let point = placement.map(|(x, y, _, _)| PhysicalPosition::new(x, y));
         let Ok(pw) = self.create_satellite_window(event_loop, point) else {
-            return;
+            return false;
         };
         if let Some(window) = pw.window.as_ref() {
             if let Some((_, _, w, h)) = placement {
@@ -10430,8 +10444,9 @@ impl App {
         }
         self.satellites.push(pw);
         let slot = self.satellites.len() - 1;
+        let mut complete = false;
         self.with_window(slot, |app| {
-            app.restore_session(snap);
+            complete = app.restore_session(snap);
             if let Some(renderer) = app.pw.renderer.as_mut() {
                 renderer.begin_reveal();
             }
@@ -10442,6 +10457,7 @@ impl App {
         } else if let Some(window) = self.satellites[slot].window.as_ref() {
             window.set_visible(true);
         }
+        complete
     }
 
     /// mark the layout changed and (re)arm the debounced session write so a burst
@@ -10475,21 +10491,23 @@ impl App {
         if let Some(dir) = path.parent() {
             let _ = ensure_user_dir(dir);
         }
-        // histories are written on a clean exit only, never from an elevated
-        // window, and the old set goes first so none outlives its session
-        let buffers = buffers_dir().filter(|_| with_buffers);
-        if let Some(dir) = buffers.as_deref() {
-            let _ = std::fs::remove_dir_all(dir);
+        // A failed history or layout write must leave the preceding snapshot
+        // intact. Layout-only saves never capture new buffer contents.
+        let previous = read_text_file(&path, MAX_STARTUP_TEXT_BYTES)
+            .and_then(|text| session::SessionFile::parse(&text));
+        let result = session::commit_snapshot(
+            buffers_dir().as_deref(),
+            with_buffers && self.persisted.restore_contents && !self.elevated(),
+            previous.iter().flat_map(session::SessionFile::buffer_names),
+            |staged| {
+                let snap = self.session_snapshot(staged)?;
+                Ok((!snap.windows.is_empty()).then(|| snap.to_json_string()))
+            },
+            |bytes| write_atomic(&path, bytes),
+        );
+        if let Err(error) = result {
+            log::warn!("could not save the session: {error}");
         }
-        let buffers = buffers.filter(|dir| {
-            self.persisted.restore_contents && !self.elevated() && ensure_user_dir(dir).is_ok()
-        });
-        let snap = self.session_snapshot(buffers.as_deref());
-        if snap.windows.is_empty() {
-            return;
-        }
-        let text = snap.to_json_string();
-        let _ = write_atomic(&path, text.as_bytes());
     }
 
     /// flush the current session now (clean-exit path) so the latest layout —
@@ -10500,56 +10518,53 @@ impl App {
         self.write_session(true);
     }
 
-    /// rebuild a saved pane tree by spawning fresh shells; pushes each leaf's new
-    /// pane id into leaf_ids in order. None if a shell fails to spawn
-    fn rebuild_node(
-        &mut self,
-        snap: &session::NodeSnap,
-        cols: usize,
-        rows: usize,
-        leaf_ids: &mut Vec<usize>,
-    ) -> Option<Node> {
-        match snap {
-            session::NodeSnap::Leaf { cwd, shell, command } => {
-                let kind = (!shell.is_empty()).then(|| ShellKind::from_label(shell));
-                let pane = self.spawn_pane(cols, rows, cwd.clone(), kind, command.as_deref()).ok()?;
-                leaf_ids.push(pane.id);
-                Some(Node::Leaf(pane))
-            }
-            session::NodeSnap::Split { vertical, ratio, a, b } => {
-                let dir = if *vertical { Dir::Vertical } else { Dir::Horizontal };
-                let a = Box::new(self.rebuild_node(a, cols, rows, leaf_ids)?);
-                let b = Box::new(self.rebuild_node(b, cols, rows, leaf_ids)?);
-                Some(Node::Split { dir, ratio: *ratio, a, b })
-            }
-        }
-    }
-
-    /// restore a saved window's tabs by spawning fresh shells in the saved
-    /// directories, playing back each pane's saved history. leaves
-    /// self.pw.tabs empty on total failure so the caller falls back to a single shell
-    fn restore_session(&mut self, sf: session::WindowSnap) {
+    /// Restore the healthy parts of a saved window. Return whether every shell
+    /// started; boot uses a partial result without replacing the saved session.
+    fn restore_session(&mut self, sf: session::WindowSnap) -> bool {
         let (cols, rows) = self.content_pane_size();
         let buffers = buffers_dir().filter(|_| self.persisted.restore_contents);
-        for tab in &sf.tabs {
-            let mut leaf_ids = Vec::new();
-            let Some(mut root) = self.rebuild_node(&tab.root, cols, rows, &mut leaf_ids) else {
+        let mut complete = true;
+        let mut active = None;
+        for (tab_slot, tab) in sf.tabs.iter().enumerate() {
+            let mut original_leaves = Vec::new();
+            let root = tab.root.rebuild(
+                &mut |cwd, shell, command| {
+                    let slot = original_leaves.len();
+                    let kind = (!shell.is_empty()).then(|| ShellKind::from_label(shell));
+                    let mut pane = match self.spawn_pane(cols, rows, cwd.map(str::to_owned), kind, command) {
+                        Ok(pane) => pane,
+                        Err(error) => {
+                            log::warn!("could not restore pane {}: {error:#}", slot + 1);
+                            original_leaves.push(None);
+                            complete = false;
+                            return None;
+                        }
+                    };
+                    original_leaves.push(Some(pane.id));
+                    if let Some((dir, name)) = buffers.as_deref()
+                        .zip(tab.buffers.get(slot).filter(|name| !name.is_empty()))
+                        && let Some(saved) = read_saved_history(&dir.join(name))
+                    {
+                        restore_buffer(&mut pane, &saved);
+                    }
+                    Some(Node::Leaf(pane))
+                },
+                &|vertical, ratio, a, b| {
+                    let dir = if vertical { Dir::Vertical } else { Dir::Horizontal };
+                    Node::Split { dir, ratio, a: Box::new(a), b: Box::new(b) }
+                },
+            );
+            let focused = original_leaves.iter().enumerate()
+                .filter_map(|(slot, id)| id.map(|id| (slot, id)))
+                .min_by_key(|(slot, _)| slot.abs_diff(tab.focused_leaf))
+                .map(|(_, id)| id);
+            let (Some(root), Some(focused)) = (root, focused) else {
                 continue;
             };
-            if let Some(dir) = buffers.as_deref() {
-                let mut panes = Vec::new();
-                leaves_mut(&mut root, &mut panes);
-                for (pane, name) in panes.into_iter().zip(&tab.buffers).filter(|(_, n)| !n.is_empty()) {
-                    if let Some(saved) = read_saved_history(&dir.join(name)) {
-                        restore_buffer(pane, &saved);
-                    }
-                }
+            let distance = tab_slot.abs_diff(sf.active_tab);
+            if active.is_none_or(|(best, _)| distance < best) {
+                active = Some((distance, self.pw.tabs.len()));
             }
-            let focused = leaf_ids
-                .get(tab.focused_leaf)
-                .copied()
-                .or_else(|| leaf_ids.first().copied())
-                .unwrap_or(0);
             self.pw.tabs.push(Tab {
                 a11y_id: focused,
                 focused,
@@ -10560,12 +10575,12 @@ impl App {
                 color: tab.color,
             });
         }
-        if self.pw.tabs.is_empty() {
-            return;
+        if let Some((_, active_tab)) = active {
+            self.pw.active_tab = active_tab;
+            self.relayout_all();
+            self.sync_tabs();
         }
-        self.pw.active_tab = sf.active_tab.min(self.pw.tabs.len() - 1);
-        self.relayout_all();
-        self.sync_tabs();
+        complete
     }
 
     fn set_pane_mode(&mut self, on: bool) {
@@ -16316,17 +16331,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("termie-buffers-{}-{nonce}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let mut tabs = Vec::new();
+        let mut staged = session::StagedBuffers::new(&dir).expect("buffer staging");
         for window in [&main, &forwarded, &tear_off] {
-            append_session_tabs(window, &mut tabs, Some(&dir));
+            append_session_tabs(window, &mut tabs, Some(&mut staged)).expect("snapshot tabs");
         }
         assert_eq!(
             tabs.iter().map(|tab| tab.title.as_deref()).collect::<Vec<_>>(),
             vec![Some("main"), Some("tear off")]
         );
-        // the alt screen is skipped, the plain pane's history is saved by pane id
+        // the alt screen is skipped, and each plain history names its own buffer
         assert_eq!(tabs[0].buffers, [""]);
-        assert_eq!(tabs[1].buffers, ["3.vt"]);
-        let saved = std::fs::read_to_string(dir.join("3.vt")).expect("buffer written");
+        assert_eq!(tabs[1].buffers.len(), 1);
+        let saved = std::fs::read_to_string(dir.join(&tabs[1].buffers[0])).expect("buffer written");
+        drop(staged);
         let _ = std::fs::remove_dir_all(&dir);
         let mut fresh = tp(4);
         restore_buffer(&mut fresh, &format!("{saved}[6n[c"));

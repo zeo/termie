@@ -5,6 +5,11 @@
 //! bare launch. each process owns one shared session.json, last-writer-wins.
 //! version 1 files held a single window at the top level and still load
 
+use std::fs;
+use std::io::{self, Write as _};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::plugin::json::Json;
 
 const VERSION: u32 = 2;
@@ -53,10 +58,85 @@ pub struct TabSnap {
     pub buffers: Vec<String>,
 }
 
-/// a buffer file name as the app writes it (`<pane id>.vt`); anything else in
-/// the file is ignored so a session can't point the reader outside its folder
+/// numeric buffer file; old layout files used pane IDs for the number
 fn buffer_name_ok(name: &str) -> bool {
     name.len() <= 24 && name.strip_suffix(".vt").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A clean save owns fresh buffer files until its session.json is published.
+/// Names keep the on-disk numeric .vt format so older saved sessions still load.
+pub struct StagedBuffers<'a> {
+    dir: &'a Path,
+    created: Vec<String>,
+    committed: bool,
+}
+
+impl<'a> StagedBuffers<'a> {
+    pub fn new(dir: &'a Path) -> io::Result<Self> {
+        crate::ensure_user_dir(dir)?;
+        Ok(Self { dir, created: Vec::new(), committed: false })
+    }
+
+    pub fn write(&mut self, text: &[u8]) -> io::Result<String> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        for _ in 0..64 {
+            let name = format!("{}.vt", now.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)));
+            let result = fs::OpenOptions::new().write(true).create_new(true).open(self.dir.join(&name));
+            match result {
+                Ok(mut file) => {
+                    self.created.push(name.clone());
+                    file.write_all(text)?;
+                    file.sync_all()?;
+                    return Ok(name);
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::AlreadyExists, "could not allocate a new session buffer"))
+    }
+}
+
+impl Drop for StagedBuffers<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            for name in &self.created {
+                let _ = fs::remove_file(self.dir.join(name));
+            }
+        }
+    }
+}
+
+/// Publish the new snapshot before removing any files referenced by the last
+/// one. Do not sweep the buffer directory: another save may have staged files
+/// there which are not yet visible in session.json.
+pub fn commit_snapshot<'a>(
+    buffers: Option<&Path>,
+    save_history: bool,
+    previous: impl IntoIterator<Item = &'a str>,
+    snapshot: impl FnOnce(Option<&mut StagedBuffers<'_>>) -> io::Result<Option<String>>,
+    publish: impl FnOnce(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut staged = buffers.filter(|_| save_history).map(StagedBuffers::new).transpose()?;
+    let Some(text) = snapshot(staged.as_mut())? else {
+        return Ok(());
+    };
+    publish(text.as_bytes())?;
+    if let Some(staged) = &mut staged {
+        staged.committed = true;
+    }
+    if let Some(dir) = buffers {
+        for name in previous.into_iter().filter(|name| buffer_name_ok(name)) {
+            if !staged.as_ref().is_some_and(|staged| staged.created.iter().any(|new| new == name)) {
+                let _ = fs::remove_file(dir.join(name));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -77,6 +157,12 @@ pub enum NodeSnap {
 }
 
 impl SessionFile {
+    pub fn buffer_names(&self) -> impl Iterator<Item = &str> {
+        self.windows.iter().flat_map(|window| &window.tabs)
+            .flat_map(|tab| &tab.buffers)
+            .map(String::as_str)
+    }
+
     pub fn to_json_string(&self) -> String {
         Json::obj([
             ("version", Json::Num(VERSION as f64)),
@@ -204,6 +290,26 @@ impl TabSnap {
 }
 
 impl NodeSnap {
+    /// Visit every original leaf in order, even after a failure. A split
+    /// collapses to its surviving side, but healthy splits keep their geometry.
+    pub fn rebuild<T>(
+        &self,
+        spawn: &mut impl FnMut(Option<&str>, &str, Option<&[String]>) -> Option<T>,
+        split: &impl Fn(bool, f32, T, T) -> T,
+    ) -> Option<T> {
+        match self {
+            Self::Leaf { cwd, shell, command } => spawn(cwd.as_deref(), shell, command.as_deref()),
+            Self::Split { vertical, ratio, a, b } => {
+                let left = a.rebuild(spawn, split);
+                let right = b.rebuild(spawn, split);
+                match (left, right) {
+                    (Some(left), Some(right)) => Some(split(*vertical, *ratio, left, right)),
+                    (left, right) => left.or(right),
+                }
+            }
+        }
+    }
+
     fn to_json(&self) -> Json {
         match self {
             NodeSnap::Leaf { cwd, shell, .. } => {
@@ -259,6 +365,46 @@ impl NodeSnap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mock_leaf(shell: &str) -> NodeSnap {
+        NodeSnap::Leaf { cwd: None, shell: shell.into(), command: None }
+    }
+
+    fn mock_split(a: NodeSnap, b: NodeSnap, vertical: bool, ratio: f32) -> NodeSnap {
+        NodeSnap::Split { vertical, ratio, a: Box::new(a), b: Box::new(b) }
+    }
+
+    #[test]
+    fn rebuild_visits_both_sides_and_collapses_only_failed_branches() {
+        let saved = mock_split(mock_leaf("first"), mock_leaf("second"), true, 0.4);
+        for (failing, expected) in [("first", Some("second")), ("second", Some("first")), ("both", None)] {
+            let mut attempted = Vec::new();
+            let rebuilt = saved.rebuild(
+                &mut |_, shell, _| {
+                    attempted.push(shell.to_string());
+                    (failing != "both" && shell != failing).then(|| shell.to_string())
+                },
+                &|_, _, _, _| panic!("only one or zero leaves should survive"),
+            );
+            assert_eq!(attempted, ["first", "second"]);
+            assert_eq!(rebuilt.as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn rebuild_preserves_orientation_and_ratio_of_healthy_nested_split() {
+        let saved = mock_split(
+            mock_leaf("missing"),
+            mock_split(mock_leaf("left"), mock_leaf("right"), false, 0.25),
+            true,
+            0.6,
+        );
+        let rebuilt = saved.rebuild(
+            &mut |_, shell, _| (shell != "missing").then(|| shell.to_string()),
+            &|vertical, ratio, a, b| format!("{vertical}:{ratio}({a},{b})"),
+        );
+        assert_eq!(rebuilt.as_deref(), Some("false:0.25(left,right)"));
+    }
 
     #[test]
     fn roundtrips_a_split_tree() {
@@ -417,4 +563,157 @@ mod tests {
             _ => panic!("expected leaf"),
         }
     }
+
+    struct SaveFixture {
+        dir: std::path::PathBuf,
+        buffers: std::path::PathBuf,
+        layout: std::path::PathBuf,
+    }
+
+    impl SaveFixture {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "termie-session-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+            ));
+            fs::create_dir(&dir).expect("new isolated fixture directory");
+            let buffers = dir.join("buffers");
+            fs::create_dir(&buffers).unwrap();
+            fs::write(buffers.join("1.vt"), "old history").unwrap();
+            fs::write(buffers.join("2.vt"), "unrelated history").unwrap();
+            let layout = dir.join("session.json");
+            fs::write(&layout, Self::layout("1.vt")).unwrap();
+            Self { dir, buffers, layout }
+        }
+
+        fn layout(name: &str) -> String {
+            format!(r#"{{"tabs":[{{"root":{{"kind":"leaf"}},"buffers":["{name}"]}}]}}"#)
+        }
+
+        fn publish(&self, bytes: &[u8]) -> io::Result<()> {
+            let tmp = self.layout.with_extension("tmp");
+            fs::write(&tmp, bytes)?;
+            fs::rename(tmp, &self.layout)
+        }
+
+        fn assert_previous_intact(&self) {
+            assert_eq!(fs::read_to_string(&self.layout).unwrap(), Self::layout("1.vt"));
+            assert_eq!(fs::read_to_string(self.buffers.join("1.vt")).unwrap(), "old history");
+            assert_eq!(fs::read_to_string(self.buffers.join("2.vt")).unwrap(), "unrelated history");
+            assert_eq!(fs::read_dir(&self.buffers).unwrap().count(), 2);
+        }
+    }
+
+    impl Drop for SaveFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn commits_new_scrollback_before_discarding_the_preceding_buffers() {
+        let f = SaveFixture::new();
+        let old = SessionFile::parse(&fs::read_to_string(&f.layout).unwrap()).unwrap();
+        commit_snapshot(
+            Some(&f.buffers),
+            true,
+            old.buffer_names(),
+            |staged| {
+                let name = staged.unwrap().write(b"new history")?;
+                assert_ne!(name, "1.vt");
+                Ok(Some(SaveFixture::layout(&name)))
+            },
+            |bytes| {
+                assert!(f.buffers.join("1.vt").exists());
+                f.publish(bytes)
+            },
+        ).unwrap();
+        let saved = SessionFile::parse(&fs::read_to_string(&f.layout).unwrap()).unwrap();
+        let name = saved.buffer_names().next().unwrap();
+        assert_eq!(fs::read_to_string(f.buffers.join(name)).unwrap(), "new history");
+        assert!(!f.buffers.join("1.vt").exists());
+        assert_eq!(fs::read_to_string(f.buffers.join("2.vt")).unwrap(), "unrelated history");
+    }
+
+    #[test]
+    fn failure_to_publish_layout_rolls_back_fresh_buffers() {
+        let f = SaveFixture::new();
+        let error = commit_snapshot(
+            Some(&f.buffers),
+            true,
+            ["1.vt"],
+            |staged| Ok(Some(SaveFixture::layout(&staged.unwrap().write(b"fresh")?))),
+            |_| Err(io::Error::other("injected layout rename failure")),
+        ).unwrap_err();
+        assert_eq!(error.to_string(), "injected layout rename failure");
+        f.assert_previous_intact();
+    }
+
+    #[test]
+    fn failed_history_write_never_publishes_a_partial_snapshot() {
+        let f = SaveFixture::new();
+        let error = commit_snapshot(
+            Some(&f.buffers),
+            true,
+            ["1.vt"],
+            |staged| {
+                staged.unwrap().write(b"first pane")?;
+                Err(io::Error::new(io::ErrorKind::WriteZero, "injected second pane write failure"))
+            },
+            |_| panic!("a partial snapshot must not be published"),
+        ).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        f.assert_previous_intact();
+    }
+
+    #[test]
+    fn failure_to_open_staging_directory_does_not_replace_layout() {
+        let f = SaveFixture::new();
+        let blocked = f.dir.join("blocked");
+        fs::write(&blocked, "not a directory").unwrap();
+        assert!(commit_snapshot(
+            Some(&blocked),
+            true,
+            ["1.vt"],
+            |_| panic!("should not take a snapshot after staging setup fails"),
+            |_| panic!("should not publish after staging setup fails"),
+        ).is_err());
+        f.assert_previous_intact();
+    }
+
+    #[test]
+    fn empty_snapshot_does_not_replace_previous_layout_or_history() {
+        let f = SaveFixture::new();
+        commit_snapshot(
+            Some(&f.buffers),
+            true,
+            ["1.vt"],
+            |staged| {
+                staged.unwrap().write(b"would otherwise be orphaned")?;
+                Ok(None)
+            },
+            |_| panic!("an empty snapshot must not be published"),
+        ).unwrap();
+        f.assert_previous_intact();
+    }
+
+    #[test]
+    fn layout_only_writes_prune_history_only_after_success() {
+        let f = SaveFixture::new();
+        let snapshot = |staged: Option<&mut StagedBuffers<'_>>| {
+            assert!(staged.is_none());
+            Ok(Some(SaveFixture::layout("")))
+        };
+        assert!(commit_snapshot(Some(&f.buffers), false, ["1.vt"], snapshot, |_| {
+            Err(io::Error::other("injected write failure"))
+        }).is_err());
+        f.assert_previous_intact();
+        commit_snapshot(Some(&f.buffers), false, ["1.vt"], snapshot, |bytes| f.publish(bytes)).unwrap();
+        assert_eq!(fs::read_to_string(&f.layout).unwrap(), SaveFixture::layout(""));
+        assert!(!f.buffers.join("1.vt").exists());
+        assert!(f.buffers.join("2.vt").exists());
+    }
+
 }
