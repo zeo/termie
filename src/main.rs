@@ -1254,6 +1254,7 @@ struct RenameState {
 /// the launch spec of a closed tab, kept so Ctrl+Shift+T can re-spawn it. only
 /// the focused pane's shell + cwd and a custom title are restored, not splits,
 /// scrollback, or running processes
+#[derive(Clone)]
 struct ClosedTab {
     shell: ShellKind,
     cwd: Option<String>,
@@ -7923,8 +7924,12 @@ impl App {
     /// open a new tab; a Some(cwd) or Some(shell) spawns a fresh shell, while
     /// None/None grabs a warm pool shell for an instant default-shell home tab
     fn new_tab_cwd(&mut self, cwd: Option<String>, shell: Option<ShellKind>) {
+        self.try_new_tab_cwd(cwd, shell, None);
+    }
+
+    fn try_new_tab_cwd(&mut self, cwd: Option<String>, shell: Option<ShellKind>, title: Option<String>) -> bool {
         if self.pw.renderer.is_none() {
-            return;
+            return false;
         }
         let t0 = Instant::now();
         let (cols, rows) = self.content_pane_size();
@@ -7955,7 +7960,7 @@ impl App {
                 focused: fid,
                 root: Some(Node::Leaf(pane)),
                 zoom: None,
-                title: None,
+                title,
                 attention: false,
                 color: None,
             });
@@ -7969,6 +7974,9 @@ impl App {
                 if from_pool { "warm pool" } else { "fresh spawn" },
                 t0.elapsed().as_secs_f64() * 1000.0
             ));
+            true
+        } else {
+            false
         }
     }
 
@@ -8753,19 +8761,17 @@ impl App {
         push_closed_tab(&mut self.closed_tabs, closed);
     }
 
-    /// re-spawn the most recently closed tab from its stored launch spec, or
-    /// show a notice when nothing has been closed
+    /// Reopen the last closed tab without consuming its launch spec until
+    /// the new shell has started and the titled tab is actually present.
     fn reopen_closed_tab(&mut self) {
-        let Some(spec) = self.closed_tabs.pop() else {
+        let Some(spec) = self.closed_tabs.last().cloned() else {
             self.show_notice("no closed tabs");
             return;
         };
-        self.new_tab_cwd(spec.cwd, Some(spec.shell));
-        if let Some(title) = spec.title
-            && let Some(tab) = self.pw.tabs.get_mut(self.pw.active_tab)
-        {
-            tab.title = Some(title);
-            self.sync_tabs();
+        if self.try_new_tab_cwd(spec.cwd, Some(spec.shell), spec.title) {
+            self.closed_tabs.pop();
+        } else {
+            self.show_error("couldn't reopen the closed tab; check its shell and folder and try again");
         }
     }
 
