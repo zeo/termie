@@ -50,20 +50,19 @@ pub fn sgr_pen(fg: Color, bg: Color, a: &Attrs) -> String {
 }
 
 fn append_sgr_pen(s: &mut String, fg: Color, bg: Color, a: &Attrs) {
-    use std::fmt::Write;
     s.push('0');
     for (on, code) in [
-        (a.bold(), 1),
-        (a.dim(), 2),
-        (a.italic(), 3),
-        (a.blink(), 5),
-        (a.inverse(), 7),
-        (a.hidden(), 8),
-        (a.strike(), 9),
-        (a.overline(), 53),
+        (a.bold(), ";1"),
+        (a.dim(), ";2"),
+        (a.italic(), ";3"),
+        (a.blink(), ";5"),
+        (a.inverse(), ";7"),
+        (a.hidden(), ";8"),
+        (a.strike(), ";9"),
+        (a.overline(), ";53"),
     ] {
         if on {
-            let _ = write!(s, ";{code}");
+            s.push_str(code);
         }
     }
     match a.underline() {
@@ -74,19 +73,53 @@ fn append_sgr_pen(s: &mut String, fg: Color, bg: Color, a: &Attrs) {
         UnderlineStyle::Dotted => s.push_str(";4:4"),
         UnderlineStyle::Dashed => s.push_str(";4:5"),
     }
-    let mut color = |base: u16, c: Color| {
-        let _ = match c {
-            Color::Indexed(n) if n < 8 && base < 58 => write!(s, ";{}", base - 8 + n as u16),
-            Color::Indexed(n) if n < 16 && base < 58 => write!(s, ";{}", base + 52 + (n - 8) as u16),
-            Color::Indexed(n) => write!(s, ";{base}:5:{n}"),
-            Color::Rgb(r, g, b) => write!(s, ";{base}:2:{r}:{g}:{b}"),
-            Color::Default | Color::DefaultBg => Ok(()),
-        };
-    };
-    color(38, fg);
-    color(48, bg);
-    color(58, a.ul);
+    append_sgr_color(s, 38, fg);
+    append_sgr_color(s, 48, bg);
+    append_sgr_color(s, 58, a.ul);
     s.push('m');
+}
+
+fn append_sgr_color(s: &mut String, base: u8, color: Color) {
+    match color {
+        Color::Indexed(n) if n < 8 && base < 58 => {
+            s.push(';');
+            push_sgr_number(s, base - 8 + n);
+        }
+        Color::Indexed(n) if n < 16 && base < 58 => {
+            s.push(';');
+            push_sgr_number(s, base + 52 + (n - 8));
+        }
+        Color::Indexed(n) => {
+            s.push(';');
+            push_sgr_number(s, base);
+            s.push_str(":5:");
+            push_sgr_number(s, n);
+        }
+        Color::Rgb(r, g, b) => {
+            s.push(';');
+            push_sgr_number(s, base);
+            s.push_str(":2:");
+            push_sgr_number(s, r);
+            s.push(':');
+            push_sgr_number(s, g);
+            s.push(':');
+            push_sgr_number(s, b);
+        }
+        Color::Default | Color::DefaultBg => {}
+    }
+}
+
+/// All SGR components fit in three decimal digits. Avoid the general integer
+/// formatter here: a saved log may change foreground and background on every
+/// cell, and all three RGB components need decimal conversion each time.
+fn push_sgr_number(s: &mut String, n: u8) {
+    if n >= 100 {
+        s.push(char::from(b'0' + n / 100));
+    }
+    if n >= 10 {
+        s.push(char::from(b'0' + n / 10 % 10));
+    }
+    s.push(char::from(b'0' + n % 10));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4790,6 +4823,40 @@ mod tests {
 
     fn row_text(g: &Grid, r: usize) -> String {
         g.lines[r].iter().map(|c| c.c).collect::<String>().trim_end().to_string()
+    }
+
+    #[test]
+    fn sgr_pen_keeps_decimal_components_and_palette_ranges() {
+        let mut attrs = Attrs::default();
+        for n in 0..=u8::MAX {
+            let fg = Color::Rgb(n, 255 - n, n.wrapping_mul(3));
+            let bg = Color::Indexed(n);
+            attrs.ul = Color::Rgb(n, n, n);
+            let indexed = match n {
+                0..=7 => (40 + n as u16).to_string(),
+                8..=15 => (100 + (n - 8) as u16).to_string(),
+                _ => format!("48:5:{n}"),
+            };
+            assert_eq!(
+                sgr_pen(fg, bg, &attrs),
+                format!("0;38:2:{n}:{}:{};{indexed};58:2:{n}:{n}:{n}m", 255 - n, n.wrapping_mul(3)),
+            );
+        }
+        let mut attrs = Attrs::default();
+        attrs.set_bold(true);
+        attrs.set_dim(true);
+        attrs.set_italic(true);
+        attrs.set_blink(true);
+        attrs.set_inverse(true);
+        attrs.set_hidden(true);
+        attrs.set_strike(true);
+        attrs.set_overline(true);
+        attrs.set_underline(UnderlineStyle::Dashed);
+        attrs.ul = Color::Indexed(3);
+        assert_eq!(
+            sgr_pen(Color::Indexed(11), Color::DefaultBg, &attrs),
+            "0;1;2;3;5;7;8;9;53;4:5;93;58:5:3m",
+        );
     }
 
     #[test]
