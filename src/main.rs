@@ -4509,7 +4509,7 @@ fn save_buffer(dir: &Path, pane: &Pane) -> Option<String> {
     if pane.term.using_alt {
         return None;
     }
-    let text = pane.term.grid.to_vt(MAX_RESTORED_LINES);
+    let text = pane.term.grid.to_vt_tail(MAX_RESTORED_LINES, MAX_BUFFER_BYTES);
     // every line starts from a reset pen, so cutting at a line break stays valid
     let text = saved_buffer_tail(&text, MAX_BUFFER_BYTES);
     if text.is_empty() {
@@ -16210,6 +16210,29 @@ mod tests {
         assert_eq!(saved_buffer_tail(text, text.len() - 2), "next\r\n");
         assert_eq!(saved_buffer_tail(text, 3), "");
         assert_eq!(saved_buffer_tail(text, 0), "");
+    }
+
+    #[test]
+    fn rolling_vt_tail_keeps_the_same_saved_bytes() {
+        let mut term = term::Terminal::new(8, 131);
+        term.set_scrollback_limit(2_320);
+        let mut parser = vte::Parser::new();
+        // Hard rows, multiple soft wraps, multi-byte boundaries, repeated
+        // real ANSI pens, and an unterminated final line.
+        let line = "\x1b[38:2:230:17:90m雪α".repeat(90) + " e\u{301}\x1b[0m\r\n";
+        for i in 0..2_500 {
+            parser.advance(&mut term, line.as_bytes());
+            if i % 11 == 0 {
+                parser.advance(&mut term, b"\r\n");
+            }
+        }
+        parser.advance(&mut term, "final 🦭".as_bytes());
+        let reference = term.grid.to_vt(2_300);
+        assert!(reference.len() > 270_000, "fixture length {} must force repeated rolling", reference.len());
+        for cap in [0, 1, 2, 5, 83, 4_096, 8_191, 16_384, 65_536, reference.len()] {
+            let rolling = term.grid.to_vt_tail(2_300, cap);
+            assert_eq!(saved_buffer_tail(&rolling, cap), saved_buffer_tail(&reference, cap), "cap={cap}");
+        }
     }
 
     #[test]

@@ -1516,7 +1516,16 @@ impl Grid {
     /// pens, for session restore. soft wraps stay unbroken so a pane of another
     /// width rewraps them, hidden text is blanked and blank screen rows below
     /// the last written one are dropped
+    #[cfg(test)]
     pub fn to_vt(&self, max_lines: usize) -> String {
+        self.to_vt_tail(max_lines, usize::MAX)
+    }
+
+    /// Keep a suffix large enough for the final byte-limit cut in save_buffer.
+    /// Dropping bytes only once well over the limit avoids repeatedly moving an
+    /// entire history buffer as successive rows are written.
+    pub fn to_vt_tail(&self, max_lines: usize, max_bytes: usize) -> String {
+        let trim_at = max_bytes.saturating_add((max_bytes / 2).max(64 * 1024));
         let blank = |c: &Cell| {
             (matches!(c.c, ' ' | '\0') || c.attrs.hidden()) && c.bg == Color::DefaultBg && !c.attrs.inverse()
         };
@@ -1568,6 +1577,16 @@ impl Grid {
             }
             if !line.wrapped {
                 out.push_str("\r\n");
+            }
+            if out.len() > trim_at {
+                // Leave at least one byte before the final cutoff, so the
+                // caller still searches for the same newline even if no more
+                // text is added. Back up to a UTF-8 boundary for this slice.
+                let mut forget = out.len() - max_bytes - 1;
+                while !out.is_char_boundary(forget) {
+                    forget -= 1;
+                }
+                drop(out.drain(..forget));
             }
         }
         out
