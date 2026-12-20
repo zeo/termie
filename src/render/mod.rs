@@ -576,6 +576,11 @@ struct SettingsGeom {
     controls: Vec<(Hot, Rect)>,
 }
 
+struct CachedTabLayout {
+    metrics: [u32; 6],
+    layout: Arc<TabLayout>,
+}
+
 struct TabLayout {
     /// (session index, tab rect, close-icon rect)
     tabs: Vec<TabEntry>,
@@ -1102,6 +1107,7 @@ pub struct Renderer {
     /// status bar so an elevated window is never mistaken for a normal one
     elevated: bool,
     tabs: Vec<String>,
+    tab_geometry: std::cell::RefCell<Option<CachedTabLayout>>,
     /// parallel to `tabs`: badge severity — 0 none, 1 running, 2 done,
     /// 3 bell, 4 failed (the tab dot colors by it)
     tab_status: Vec<u8>,
@@ -1860,6 +1866,7 @@ impl Renderer {
             mark_mode: false,
             elevated: false,
             tabs: Vec::new(),
+            tab_geometry: Default::default(),
             tab_status: Vec::new(),
             tab_colors: Vec::new(),
             active_tab: 0,
@@ -2660,7 +2667,11 @@ impl Renderer {
             // a pure switch: slide the accent rail from the old tab to the new
             self.tab_slide = Some((self.active_tab, Instant::now()));
         }
-        self.tabs = tabs;
+        // Labels (but not the active index, signals or colours) affect widths.
+        if self.tabs != tabs {
+            *self.tab_geometry.get_mut() = None;
+            self.tabs = tabs;
+        }
         self.active_tab = active;
     }
 
@@ -2962,7 +2973,22 @@ impl Renderer {
         (0.0, 0.0, self.pad + self.badge_size() + tokens::px(tokens::SPACE_XS, self.scale), self.title_bar_h)
     }
 
-    fn tab_layout(&self) -> TabLayout {
+    /// One immutable snapshot for paint, mouse routing and accessibility.
+    /// Check geometry here, not at paint time: input can arrive first after
+    /// resize or a DPI/text-scale change. Chrome is a fixed-advance font.
+    fn tab_layout(&self) -> Arc<TabLayout> {
+        let metrics = [self.config.width, self.scale.to_bits(), self.device_scale.to_bits(),
+            self.pad.to_bits(), self.title_bar_h.to_bits(), self.atlas.metrics(FontId::Chrome).cell_w.to_bits()];
+        let mut slot = self.tab_geometry.borrow_mut();
+        if let Some(cached) = slot.as_ref().filter(|cached| cached.metrics == metrics) {
+            return Arc::clone(&cached.layout);
+        }
+        let layout = Arc::new(self.compute_tab_layout());
+        *slot = Some(CachedTabLayout { metrics, layout: Arc::clone(&layout) });
+        layout
+    }
+
+    fn compute_tab_layout(&self) -> TabLayout {
         let s = self.scale;
         let t = |pt| tokens::px(pt, s);
         let h = self.title_bar_h;
@@ -3023,7 +3049,7 @@ impl Renderer {
         let tabs = self.tab_layout();
         A11yChromeLayout {
             title_bar: (0.0, 0.0, self.config.width as f32, self.title_bar_h),
-            tabs: tabs.tabs.into_iter().map(|(index, rect, _)| (index, rect)).collect(),
+            tabs: tabs.tabs.iter().map(|&(index, rect, _)| (index, rect)).collect(),
             new_tab: tabs.newtab,
             new_tab_menu: tabs.newtab_menu,
             controls: self
@@ -8402,6 +8428,54 @@ mod hit_tests {
         );
         assert!(drag_hint_variants(Some(Hot::TabClose(2))).is_empty());
         assert!(drag_hint_variants(Some(Hot::Gear)).is_empty());
+    }
+
+    #[test]
+    fn tab_hit_geometry_is_current_before_paint_and_shared_until_it_changes() {
+        let _gpu = gpu_serial();
+        let Some(mut r) = headless() else { return };
+        let check = |r: &Renderer| {
+            let cached = r.tab_layout();
+            let fresh = r.compute_tab_layout();
+            assert_eq!(cached.tabs, fresh.tabs);
+            assert_eq!(cached.wordmark, fresh.wordmark);
+            assert_eq!(cached.newtab, fresh.newtab);
+            assert_eq!(cached.newtab_menu, fresh.newtab_menu);
+            let right_edge = r.control_rects()[0].1;
+            for &(i, (x, y, w, h), (cx, cy, cw, ch)) in &fresh.tabs {
+                // Extremely narrow windows can put controls over the tabs;
+                // their existing hit priority (and zero-width targets) stands.
+                let (px, py) = (x + 1.0, y + h * 0.5);
+                if w > 2.0 && px < right_edge {
+                    assert!(matches!(r.hit_test(px, py), Hit::Button(Hot::Tab(j)) if j == i));
+                }
+                if cw > 0.0 && cx + cw * 0.5 < right_edge {
+                    assert!(matches!(r.hit_test(cx + cw * 0.5, cy + ch * 0.5), Hit::Button(Hot::TabClose(j)) if j == i));
+                }
+            }
+            assert!(Arc::ptr_eq(&cached, &r.tab_layout()));
+            cached
+        };
+        let labels = || vec!["build".to_owned(), "shell".to_owned(), "notes".to_owned()];
+        r.set_tabs(labels(), 0);
+        let initial = check(&r);
+        r.set_tabs(labels(), 2);
+        assert!(Arc::ptr_eq(&initial, &check(&r)), "switching tabs needs no layout");
+        r.resize(900, 600);
+        let resized = check(&r);
+        assert!(!Arc::ptr_eq(&initial, &resized));
+        r.resize(900, 650);
+        assert!(Arc::ptr_eq(&resized, &check(&r)), "height doesn't resize the tab strip");
+        r.set_tabs(vec!["a renamed tab".into(), "a longer title".into(), "λ".into()], 1);
+        let renamed = check(&r);
+        assert!(!Arc::ptr_eq(&resized, &renamed));
+        r.set_ui_factor(1.25);
+        let scaled = check(&r);
+        assert!(!Arc::ptr_eq(&renamed, &scaled));
+        r.set_scale(1.5);
+        assert!(!Arc::ptr_eq(&scaled, &check(&r)));
+        r.set_tabs(Vec::new(), 0);
+        assert!(check(&r).tabs.is_empty());
     }
 
     #[test]
