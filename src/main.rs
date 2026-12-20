@@ -10424,10 +10424,11 @@ impl App {
             bold_as_bright: r.bold_as_bright(),
             line_height: r.line_height(),
             theme: r.theme(),
-            font: Some(r.font_name().to_string()),
             font_weight: r.font_weight(),
             min_contrast: r.min_contrast(),
             ligatures: r.ligatures(),
+            // Keep the committed font, even if the main renderer is
+            // previewing another font or still using a temporary fallback.
             ..self.persisted.clone()
         };
         let _ = write_atomic(&path, config::render(&p).as_bytes());
