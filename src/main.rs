@@ -5070,6 +5070,7 @@ impl App {
         let settings = &self.persisted;
         renderer.set_theme(self.resolved_theme());
         renderer.set_elevated(self.elevated());
+        renderer.set_broadcast(self.broadcast);
         renderer.set_color_overrides(load_color_overrides());
         renderer.set_cursor_style(settings.cursor);
         renderer.set_cursor_blink(settings.cursor_blink);
@@ -5515,6 +5516,20 @@ impl App {
     fn redraw(&self) {
         if let Some(w) = &self.pw.window {
             w.request_redraw();
+        }
+    }
+
+    /// Broadcast input is process-wide, even when a satellite is swapped into
+    /// self.pw. Keep every window's indicator synchronized with that one mode.
+    fn toggle_broadcast(&mut self) {
+        self.broadcast = !self.broadcast;
+        for pane_window in std::iter::once(&mut self.pw).chain(&mut self.satellites) {
+            if let Some(renderer) = pane_window.renderer.as_mut() {
+                renderer.set_broadcast(self.broadcast);
+            }
+            if let Some(window) = pane_window.window.as_ref() {
+                window.request_redraw();
+            }
         }
     }
 
@@ -8442,13 +8457,7 @@ impl App {
             PaletteAction::FontInc => self.nudge_font(1.0),
             PaletteAction::FontDec => self.nudge_font(-1.0),
             PaletteAction::FontReset => self.nudge_font(0.0),
-            PaletteAction::ToggleBroadcast => {
-                self.broadcast = !self.broadcast;
-                if let Some(r) = self.pw.renderer.as_mut() {
-                    r.set_broadcast(self.broadcast);
-                }
-                self.redraw();
-            }
+            PaletteAction::ToggleBroadcast => self.toggle_broadcast(),
             PaletteAction::OpenFind => self.open_find(),
             PaletteAction::OpenPalette => {
                 self.folder_snippets = self.focused_cwd().map(|d| folder_snippets(Path::new(&d))).unwrap_or_default();
