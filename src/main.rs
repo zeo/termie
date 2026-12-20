@@ -1148,6 +1148,18 @@ struct PaletteState {
     mode: PaletteMode,
 }
 
+impl PaletteState {
+    /// A repaint can report the same pointer position again. Only real
+    /// movement onto another row overrides the keyboard's selection.
+    fn hover_row(&mut self, moved: bool, row: Option<usize>) -> bool {
+        if moved && let Some(i) = row && i != self.selected {
+            self.selected = i;
+            return true;
+        }
+        false
+    }
+}
+
 /// Arrows inside a known prefix cannot wrap. Only count the remaining
 /// entries for a boundary or a stale selection after the list changed.
 fn palette_step(selected: usize, down: bool, fixed: usize, tail_len: impl FnOnce() -> usize) -> usize {
@@ -11922,26 +11934,15 @@ impl App {
         if modal == Some(PointerModal::FullyBlocking) {
             return;
         }
-        // hovering the open palette moves its selection with the pointer
-        if self.palette.is_some() {
-            if let Some(i) = self.pw.renderer.as_ref().and_then(|r| r.palette_row_at(px, py))
-                && self.palette.as_ref().map(|p| p.selected) != Some(i)
-            {
-                if let Some(p) = self.palette.as_mut() {
-                    p.selected = i;
-                }
+        // A resting pointer must not steal an arrow-key selection on repaint.
+        if let Some(p) = self.palette.as_mut() {
+            if p.hover_row(moved, self.pw.renderer.as_ref().and_then(|r| r.palette_row_at(px, py))) {
                 self.redraw();
             }
             return;
         }
-        // hovering the font picker previews the font under the pointer
-        if self.font_pick.is_some() {
-            if let Some(i) = self.pw.renderer.as_ref().and_then(|r| r.palette_row_at(px, py))
-                && self.font_pick.as_ref().map(|p| p.selected) != Some(i)
-            {
-                if let Some(p) = self.font_pick.as_mut() {
-                    p.selected = i;
-                }
+        if let Some(p) = self.font_pick.as_mut() {
+            if p.hover_row(moved, self.pw.renderer.as_ref().and_then(|r| r.palette_row_at(px, py))) {
                 self.font_pick_preview(None);
             }
             return;
@@ -16156,6 +16157,22 @@ mod tests {
         assert!(r.iter().all(|(l, _)| fuzzy_score("split", l).is_some()));
         assert!(r.first().map(|(l, _)| l.starts_with("split")).unwrap_or(false));
         assert_eq!(palette_filter("", std::iter::empty()).len(), all_palette_actions().len());
+    }
+
+    #[test]
+    fn palette_hover_preserves_keyboard_selection_until_the_pointer_moves() {
+        let mut p = PaletteState { mode: PaletteMode::Commands, query: String::new(), selected: 0 };
+        assert!(p.hover_row(true, Some(2)));
+        // Down moves the highlight while the pointer still rests over row 2.
+        p.selected = palette_step(p.selected, true, 5, || 0);
+        assert!(!p.hover_row(false, Some(2)));
+        assert_eq!(p.selected, 3);
+        assert!(!p.hover_row(true, None));
+        assert_eq!(p.selected, 3);
+        assert!(p.hover_row(true, Some(2)));
+        assert_eq!(p.selected, 2);
+        // No repeated font preview or redraw for movement within the same row.
+        assert!(!p.hover_row(true, Some(2)));
     }
 
     #[test]
