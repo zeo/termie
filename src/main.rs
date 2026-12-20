@@ -7609,6 +7609,15 @@ impl App {
     /// IME lifecycle for whichever window is swapped into self.pw: the preedit
     /// draws inline until the composition commits or cancels
     fn on_ime(&mut self, ime: Ime) {
+        // IME events bypass ordinary key routing. While the terminal does not
+        // own text focus, neither paint a preedit nor send a commit to a pane.
+        if self.pw.chrome_focus.is_some() || self.overlay_open() || !self.terminal_surface_uncovered() {
+            self.pw.ime_composing = false;
+            self.pw.ime_preedit.clear();
+            self.pw.ime_preedit_caret = None;
+            self.redraw();
+            return;
+        }
         match ime {
             Ime::Enabled => {}
             Ime::Preedit(text, cursor) => {
