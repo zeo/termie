@@ -1,5 +1,5 @@
 use crate::fxhash::FxHashMap;
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::VecDeque;
 
 use crate::color::Color;
@@ -516,12 +516,26 @@ impl Line {
     }
 }
 
-/// a style run: the cell count, then flags, link and cluster as varints and
-/// the fg, bg and underline colors, then each cell's char as UTF-8. most
-/// history rows are a few runs of ASCII, so a 24-byte cell becomes one byte
+/// a style run: the cell count, a byte marking which of the flags, link,
+/// cluster, fg, bg and underline color differ from the run before (the first
+/// from a default cell), those fields as varints and colors, then each cell's
+/// char as UTF-8. most history rows are a few runs of ASCII, so a 24-byte
+/// cell becomes one byte and an unstyled run costs two bytes of header
 fn pack_cells(cells: &[Cell]) -> Box<[u8]> {
-    let mut out = Vec::with_capacity(cells.len() + 16);
+    thread_local! {
+        // one exact allocation per row instead of growing and shrinking a guess
+        static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+    SCRATCH.with_borrow_mut(|out| {
+        out.clear();
+        pack_cells_into(cells, out);
+        Box::from(out.as_slice())
+    })
+}
+
+fn pack_cells_into(cells: &[Cell], out: &mut Vec<u8>) {
     let mut rest = cells;
+    let mut changed = rest.first().map_or(0, |c| style_changes(c, &Cell::default()));
     while let Some(first) = rest.first() {
         let run = rest
             .iter()
@@ -529,11 +543,21 @@ fn pack_cells(cells: &[Cell]) -> Box<[u8]> {
                 c.fg != first.fg || c.bg != first.bg || c.attrs != first.attrs || c.link != first.link || c.cluster != first.cluster
             })
             .unwrap_or(rest.len());
-        push_varint(&mut out, run as u32);
-        push_varint(&mut out, first.attrs.flags.into());
-        push_varint(&mut out, first.link.into());
-        push_varint(&mut out, first.cluster);
-        for color in [first.fg, first.bg, first.attrs.ul] {
+        push_varint(out, run as u32);
+        out.push(changed);
+        if changed & 1 != 0 {
+            push_varint(out, first.attrs.flags.into());
+        }
+        if changed & 2 != 0 {
+            push_varint(out, first.link.into());
+        }
+        if changed & 4 != 0 {
+            push_varint(out, first.cluster);
+        }
+        for (bit, color) in [(8, first.fg), (16, first.bg), (32, first.attrs.ul)] {
+            if changed & bit == 0 {
+                continue;
+            }
             match color {
                 Color::Default => out.push(0),
                 Color::DefaultBg => out.push(1),
@@ -550,8 +574,19 @@ fn pack_cells(cells: &[Cell]) -> Box<[u8]> {
             }
         }
         rest = &rest[run..];
+        changed = rest.first().map_or(0, |next| style_changes(next, first));
     }
-    out.into_boxed_slice()
+}
+
+/// the style fields of `cell` that differ from `base`, as the bits of a
+/// pack_cells run header
+fn style_changes(cell: &Cell, base: &Cell) -> u8 {
+    u8::from(cell.attrs.flags != base.attrs.flags)
+        | u8::from(cell.link != base.link) << 1
+        | u8::from(cell.cluster != base.cluster) << 2
+        | u8::from(cell.fg != base.fg) << 3
+        | u8::from(cell.bg != base.bg) << 4
+        | u8::from(cell.attrs.ul != base.attrs.ul) << 5
 }
 
 fn push_varint(out: &mut Vec<u8>, mut n: u32) {
@@ -614,12 +649,25 @@ impl<'a> PackedCells<'a> {
 
     fn run_header(&mut self) {
         self.left = self.varint();
-        self.style.attrs.flags = self.varint() as u16;
-        self.style.link = self.varint() as u16;
-        self.style.cluster = self.varint();
-        self.style.fg = self.color();
-        self.style.bg = self.color();
-        self.style.attrs.ul = self.color();
+        let changed = self.byte();
+        if changed & 1 != 0 {
+            self.style.attrs.flags = self.varint() as u16;
+        }
+        if changed & 2 != 0 {
+            self.style.link = self.varint() as u16;
+        }
+        if changed & 4 != 0 {
+            self.style.cluster = self.varint();
+        }
+        if changed & 8 != 0 {
+            self.style.fg = self.color();
+        }
+        if changed & 16 != 0 {
+            self.style.bg = self.color();
+        }
+        if changed & 32 != 0 {
+            self.style.attrs.ul = self.color();
+        }
     }
 
     fn next_cell(&mut self) -> Cell {
@@ -1799,7 +1847,7 @@ impl Grid {
     /// pens, for session restore. soft wraps stay unbroken so a pane of another
     /// width rewraps them, hidden text is blanked and blank screen rows below
     /// the last written one are dropped
-    #[cfg(test)]
+    #[cfg(any(test, feature = "microbench"))]
     pub fn to_vt(&self, max_lines: usize) -> String {
         self.to_vt_tail(max_lines, usize::MAX)
     }
@@ -3738,6 +3786,12 @@ mod tests {
             assert!(written.packed.is_none());
             assert_eq!(written[1..], expect[1..]);
         }
+        // a run stores only the style fields that changed since the run before
+        let plain = [Cell { c: 'h', ..Cell::default() }, Cell { c: 'i', ..Cell::default() }];
+        assert_eq!(&*pack_cells(&plain), &[2, 0, b'h', b'i']);
+        let mut tinted = plain;
+        tinted[1].fg = Color::Indexed(3);
+        assert_eq!(&*pack_cells(&tinted), &[1, 0, b'h', 1, 8, 2, 3, b'i']);
         let blank = Line::packed(&[Cell::default(); 3], 3, true, true);
         assert!(blank.untouched() && blank.len() == 3 && blank.erased_bg() == Some(Color::DefaultBg));
         assert_eq!(Line::packed(&[Cell::default(); 3], 0, false, false).len(), 0);
