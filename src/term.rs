@@ -182,6 +182,10 @@ pub struct Terminal {
     /// drop a line feed that arrives before anything is printed on an empty
     /// screen: cmd emits one ahead of its first prompt
     pub skip_opening_newline: bool,
+    /// the parser feeding this terminal is known to be between sequences
+    ground: bool,
+    /// that parser may hold the first bytes of a character
+    split_char: bool,
 }
 
 impl Terminal {
@@ -224,7 +228,85 @@ impl Terminal {
             dcs: None,
             sixel_display_mode: false,
             skip_opening_newline: false,
+            ground: true,
+            split_char: false,
         }
+    }
+
+    /// `parser.advance(self, bytes)`, except that text between escape
+    /// sequences is printed a run at a time instead of through the parser. a
+    /// parser fed this way must not be advanced directly as well
+    pub fn feed(&mut self, parser: &mut vte::Parser, bytes: &[u8]) {
+        let mut at = 0;
+        while at < bytes.len() {
+            let rest = &bytes[at..];
+            if !self.ground {
+                // stops after the next sequence that returns to the ground state
+                at += parser.advance_until_terminated(self, rest);
+                continue;
+            }
+            let printed = if self.split_char { 0 } else { self.print_text(rest) };
+            if printed > 0 {
+                at += printed;
+                continue;
+            }
+            // an escape, or a character that is invalid or split between two
+            // feeds. the parser decodes those, and is done with them at the
+            // next ASCII byte. given more, vte can drop what follows a split
+            // two-byte character
+            let len = rest.iter().position(u8::is_ascii).map_or(rest.len(), |i| i + 1);
+            let last = rest[len - 1];
+            self.split_char = !last.is_ascii();
+            self.ground = last != 0x1b;
+            if self.ground {
+                parser.advance(self, &rest[..len]);
+                at += len;
+            }
+        }
+    }
+
+    /// print and execute leading text, up to an escape or invalid UTF-8
+    fn print_text(&mut self, bytes: &[u8]) -> usize {
+        let mut rest = bytes;
+        while let Some(&b) = rest.first() {
+            let run = |same: fn(&u8) -> bool| rest.iter().position(|b| !same(b)).unwrap_or(rest.len());
+            let len = match b {
+                b' '..=b'~' => {
+                    let len = run(|b| matches!(b, b' '..=b'~'));
+                    self.print_ascii(&rest[..len]);
+                    len
+                }
+                0x1b => break,
+                0..0x20 => {
+                    self.execute(b);
+                    1
+                }
+                0x7f.. => {
+                    let len = run(|b| *b >= 0x7f);
+                    let Ok(text) = std::str::from_utf8(&rest[..len]) else { break };
+                    for c in text.chars() {
+                        match c {
+                            '\u{80}'..='\u{9f}' => self.execute(c as u8),
+                            _ => self.print(c),
+                        }
+                    }
+                    len
+                }
+            };
+            rest = &rest[len..];
+        }
+        bytes.len() - rest.len()
+    }
+
+    fn print_ascii(&mut self, run: &[u8]) {
+        if self.active_charset() == Charset::DecGraphics {
+            run.iter().for_each(|&b| self.print(char::from(b)));
+            return;
+        }
+        self.skip_opening_newline = false;
+        self.grid.put_ascii(run);
+        self.last_print = run.last().map(|&b| char::from(b));
+        self.mark_dirty();
     }
 
     fn queue_response(&mut self, reply: &[u8]) {
@@ -294,9 +376,12 @@ impl Terminal {
         self.grid.cursor.wrap_pending = false;
     }
 
+    fn active_charset(&self) -> Charset {
+        if self.gl == 0 { self.g0 } else { self.g1 }
+    }
+
     fn map_charset(&self, c: char) -> char {
-        let active = if self.gl == 0 { self.g0 } else { self.g1 };
-        if active == Charset::DecGraphics {
+        if self.active_charset() == Charset::DecGraphics {
             dec_special_graphics(c)
         } else {
             c
@@ -922,7 +1007,12 @@ impl Perform for Terminal {
         self.mark_dirty();
     }
 
+    fn terminated(&self) -> bool {
+        self.ground
+    }
+
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _ignore: bool, action: char) {
+        self.ground = true;
         let private = intermediates.first() == Some(&b'?');
         match action {
             'A' => self.grid.move_up(param_at(params, 0, 1) as usize),
@@ -1151,6 +1241,7 @@ impl Perform for Terminal {
     }
 
     fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+        self.ground = true;
         // charset designation: ESC ( Fc -> g0, ESC ) Fc -> g1 (0 = DEC special
         // graphics, anything else treated as ascii)
         if let Some(&i) = intermediates.first()
@@ -1213,7 +1304,9 @@ impl Perform for Terminal {
         self.mark_dirty();
     }
 
-    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+    fn osc_dispatch(&mut self, params: &[&[u8]], bell_terminated: bool) {
+        // ended by ST instead, the parser still has the backslash to come
+        self.ground = bell_terminated;
         let Some(&kind) = params.first() else {
             return;
         };

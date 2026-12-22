@@ -54,7 +54,7 @@ pub fn maybe_run() -> bool {
 
     let mut term = Terminal::new(rows, cols);
     let mut parser = Parser::new();
-    parser.advance(&mut term, &bytes);
+    term.feed(&mut parser, &bytes);
 
     // optionally resize after feeding, to exercise reflow: --resize COLSxROWS
     if let Some(rs) = val("--resize")

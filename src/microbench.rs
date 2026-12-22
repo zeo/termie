@@ -167,21 +167,21 @@ fn parser_benches(filter: &Option<String>) {
     let mut term = Terminal::new(50, 200);
     let mut p = vte::Parser::new();
     bench("vte_parse_plain_stream", filter, Some(screen.len()), 3000, || {
-        p.advance(&mut term, black_box(&screen));
+        term.feed(&mut p, black_box(&screen));
     });
 
     let csi = csi_chunk(50 * 200 * 2);
     let mut term = Terminal::new(50, 200);
     let mut p = vte::Parser::new();
     bench("vte_parse_csi_stream", filter, Some(csi.len()), 3000, || {
-        p.advance(&mut term, black_box(&csi));
+        term.feed(&mut p, black_box(&csi));
     });
 
     let comb = combining_chunk(50 * 200 * 4);
     let mut term = Terminal::new(50, 200);
     let mut p = vte::Parser::new();
     bench("vte_parse_combining_stream", filter, Some(comb.len()), 3000, || {
-        p.advance(&mut term, black_box(&comb));
+        term.feed(&mut p, black_box(&comb));
     });
 }
 
@@ -205,10 +205,10 @@ fn edit_benches(filter: &Option<String>) {
         let mut term = Terminal::new(40, 120);
         let mut parser = vte::Parser::new();
         let mut scanner = ApcScanner::default();
-        parser.advance(&mut term, b"~/work $ git diff --cached -- src/features/device/config.toml\r");
+        term.feed(&mut parser, b"~/work $ git diff --cached -- src/features/device/config.toml\r");
         bench(name, filter, Some(data.len()), 16_384, || {
             let (pass, _) = scanner.feed(black_box(data));
-            parser.advance(&mut term, pass);
+            term.feed(&mut parser, pass);
         });
     }
 }
@@ -229,7 +229,7 @@ fn prompt_benches(filter: &Option<String>) {
     let mut scanner = ApcScanner::default();
     let mut pump = |term: &mut Terminal| {
         let (pass, _) = scanner.feed(black_box(CMD));
-        parser.advance(term, pass);
+        term.feed(&mut parser, pass);
     };
     for _ in 0..5100 {
         pump(&mut term);
@@ -268,7 +268,7 @@ fn grid_benches(filter: &Option<String>) {
     let mut term = Terminal::new(40, 120);
     let mut parser = vte::Parser::new();
     bench("grid_clear_and_redraw_half", filter, Some(frame.len()), 20_000, || {
-        parser.advance(&mut term, black_box(&frame));
+        term.feed(&mut parser, black_box(&frame));
         term.grid.release_cleared_rows();
     });
 }
@@ -350,7 +350,7 @@ fn filled_terminal(rows: usize, cols: usize, mode: u8) -> Terminal {
         // exactly cols chars per row wraps to fill the next row (no blank cells)
     }
     let mut t = Terminal::new(rows, cols);
-    vte::Parser::new().advance(&mut t, &buf);
+    t.feed(&mut vte::Parser::new(), &buf);
     t
 }
 
@@ -388,7 +388,7 @@ fn render_benches(filter: &Option<String>) {
             let mut parser = vte::Parser::new();
             let t0 = Instant::now();
             for chunk in code.chunks(4096) {
-                parser.advance(&mut term, chunk);
+                term.feed(&mut parser, chunk);
                 black_box(crate::render::Renderer::bench_draw_grid(&mut atlas, &term, 1, true));
             }
             best = best.min(t0.elapsed());
@@ -509,7 +509,7 @@ fn mem_benches(filter: &Option<String>) {
             let mut parser = vte::Parser::new();
             // repeat until history is full, like a long-lived pane
             while term.grid.scrollback.len() < term.grid.scrollback_limit {
-                parser.advance(&mut term, data);
+                term.feed(&mut parser, data);
             }
             let heap = live_bytes() - before;
             println!("{label:<42} {:>12} {:>14}", term.grid.total_lines(), heap / 1024);
@@ -537,10 +537,10 @@ fn mem_benches(filter: &Option<String>) {
             let before = live_bytes();
             let mut term = Terminal::new(rows, cols);
             let mut parser = vte::Parser::new();
-            parser.advance(&mut term, &log[..log.len().min(rows * cols * 2)]);
+            term.feed(&mut parser, &log[..log.len().min(rows * cols * 2)]);
             term.grid.release_cleared_rows();
-            parser.advance(&mut term, clear);
-            parser.advance(&mut term, b"user@host:~/src$ ");
+            term.feed(&mut parser, clear);
+            term.feed(&mut parser, b"user@host:~/src$ ");
             term.grid.release_cleared_rows();
             println!("{label:<42} {:>12} {:>14}", term.grid.total_lines(), (live_bytes() - before) / 1024);
         }
@@ -575,8 +575,8 @@ fn mem_benches(filter: &Option<String>) {
         atlas.prewarm_ascii();
         let mut term = Terminal::new(40, 120);
         let mut p = vte::Parser::new();
-        p.advance(&mut term, &code[..code.len().min(6000)]);
-        p.advance(&mut term, b"\x1b[1mbold \x1b[3mitalic\x1b[0m e\xcc\x81\xcc\xa3 a\xcc\x88 \xe2\x94\x80\xe2\x94\x82 \xc3\xa9\xc3\xa8\r\n");
+        term.feed(&mut p, &code[..code.len().min(6000)]);
+        term.feed(&mut p, b"\x1b[1mbold \x1b[3mitalic\x1b[0m e\xcc\x81\xcc\xa3 a\xcc\x88 \xe2\x94\x80\xe2\x94\x82 \xc3\xa9\xc3\xa8\r\n");
         black_box(crate::render::Renderer::bench_draw_grid(&mut atlas, &term, 1, ligatures));
         drop(term);
         let pending = atlas.pending_bytes();
@@ -594,7 +594,7 @@ fn mem_benches(filter: &Option<String>) {
         let mut atlas = GlyphAtlas::new(16.0, 13.0, 2.0, None, 1.32);
         atlas.prewarm_ascii();
         let mut term = Terminal::new(40, 120);
-        vte::Parser::new().advance(&mut term, b"user@host:~$ ls -la ../src\r\n-rw-r--r-- 1 user user 4096 main.rs\r\nuser@host:~$ ");
+        term.feed(&mut vte::Parser::new(), b"user@host:~$ ls -la ../src\r\n-rw-r--r-- 1 user user 4096 main.rs\r\nuser@host:~$ ");
         black_box(crate::render::Renderer::bench_draw_grid(&mut atlas, &term, 1, true));
         drop(term);
         println!("{label:<42} {:>12} {:>14}", "", (live_bytes() - before) / 1024);
@@ -612,7 +612,7 @@ fn mem_benches(filter: &Option<String>) {
             text.push(c);
         }
         let mut term = Terminal::new(40, 120);
-        vte::Parser::new().advance(&mut term, text.as_bytes());
+        term.feed(&mut vte::Parser::new(), text.as_bytes());
         black_box(crate::render::Renderer::bench_draw_grid(&mut atlas, &term, 1, true));
         drop(term);
         let pending = atlas.pending_bytes();
@@ -631,10 +631,10 @@ fn mem_benches(filter: &Option<String>) {
         atlas.load_system_fonts();
         let mut term = Terminal::new(40, 120);
         let mut p = vte::Parser::new();
-        p.advance(&mut term, b"user@host:~$ ");
+        term.feed(&mut p, b"user@host:~$ ");
         black_box(crate::render::Renderer::bench_draw_grid(&mut atlas, &term, 1, true));
         let before = live_bytes();
-        p.advance(&mut term, "build ok \u{1F680} tests \u{2728} done \u{1F389}\r\nuser@host:~$ ".as_bytes());
+        term.feed(&mut p, "build ok \u{1F680} tests \u{2728} done \u{1F389}\r\nuser@host:~$ ".as_bytes());
         black_box(crate::render::Renderer::bench_draw_grid(&mut atlas, &term, 1, true));
         println!("{label:<42} {:>12} {:>14}", "", (live_bytes() as isize - before as isize) / 1024);
     }
@@ -644,14 +644,14 @@ fn mem_benches(filter: &Option<String>) {
         let mut src = Terminal::new(40, 120);
         let mut parser = vte::Parser::new();
         while src.grid.scrollback.len() < src.grid.scrollback_limit {
-            parser.advance(&mut src, &log);
-            parser.advance(&mut src, &code);
+            src.feed(&mut parser, &log);
+            src.feed(&mut parser, &code);
         }
         let saved = src.grid.to_vt(5000);
         drop(src);
         let before = live_bytes();
         let mut term = Terminal::new(40, 120);
-        vte::Parser::new().advance(&mut term, saved.as_bytes());
+        term.feed(&mut vte::Parser::new(), saved.as_bytes());
         println!("{label:<42} {:>12} {:>14}", term.grid.total_lines(), (live_bytes() - before) / 1024);
     }
 }
@@ -664,7 +664,7 @@ fn count_workloads(filter: &Option<String>) {
         let mut term = Terminal::new(50, 200);
         let mut p = vte::Parser::new();
         for _ in 0..400 {
-            p.advance(&mut term, black_box(&data));
+            term.feed(&mut p, black_box(&data));
         }
         println!("count_scroll_plain {}", term.grid.total_lines());
     }
@@ -673,7 +673,7 @@ fn count_workloads(filter: &Option<String>) {
         let mut term = Terminal::new(50, 200);
         let mut p = vte::Parser::new();
         for _ in 0..400 {
-            p.advance(&mut term, black_box(&data));
+            term.feed(&mut p, black_box(&data));
         }
         println!("count_scroll_csi {}", term.grid.total_lines());
     }

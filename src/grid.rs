@@ -315,6 +315,10 @@ pub struct Line {
     // access invalidates this hint; false never means the row has ink.
     blank: bool,
     pub wrapped: bool,
+    // at least this many cells at the end of `cells` are default cells, so
+    // a row going to history isn't scanned back from the margin. 0 means
+    // unknown, which is what any unspecific mutable access leaves behind
+    blank_tail: u16,
     // width of a row that holds no cells of its own, because it was never
     // touched or was cleared to default cells; they are allocated on first
     // access, so a screen costs one row per line the shell actually writes;
@@ -336,7 +340,7 @@ impl PartialEq for Line {
 
 impl Line {
     fn new(cells: Vec<Cell>, wrapped: bool) -> Self {
-        Line { blank: false, wrapped, untouched_cols: 0, cells: OnceCell::from(cells), packed: None }
+        Line { blank: false, wrapped, blank_tail: 0, untouched_cols: 0, cells: OnceCell::from(cells), packed: None }
     }
 
     /// a history row holding `cells` padded with defaults to `len`; its
@@ -349,6 +353,7 @@ impl Line {
         Line {
             blank,
             wrapped,
+            blank_tail: 0,
             untouched_cols: len as u32,
             cells: OnceCell::new(),
             packed: (used > 0).then(|| pack_cells(&cells[..used])),
@@ -365,7 +370,28 @@ impl Line {
         if self.cells.get().is_none() || self.packed.is_some() {
             self.allocate();
         }
+        self.blank_tail = 0;
         self.cells.get_mut().unwrap()
+    }
+
+    /// the cells, for a write that leaves every default cell from `end` on alone
+    #[inline]
+    fn cells_up_to(&mut self, end: usize) -> &mut [Cell] {
+        let tail = self.default_tail().min(self.len().saturating_sub(end));
+        self.cells_mut();
+        self.blank = false;
+        self.set_default_tail(tail);
+        self.cells.get_mut().unwrap()
+    }
+
+    #[inline]
+    fn default_tail(&self) -> usize {
+        if self.untouched() { self.untouched_cols as usize } else { self.blank_tail.into() }
+    }
+
+    #[inline]
+    fn set_default_tail(&mut self, cells: usize) {
+        self.blank_tail = cells.min(u16::MAX.into()) as u16;
     }
 
     #[cold]
@@ -429,6 +455,7 @@ impl Line {
     fn set_width(&mut self, cols: usize) {
         if self.untouched() {
             self.untouched_cols = cols as u32;
+            self.blank_tail = 0;
         } else if self.len() != cols {
             self.resize(cols, Cell::default());
         }
@@ -461,6 +488,7 @@ impl Line {
         self.cells = OnceCell::new();
         self.packed = None;
         self.blank = true;
+        self.blank_tail = 0;
     }
 
     fn reset_blank(&mut self) {
@@ -476,6 +504,8 @@ impl Line {
             *pair = [Cell::default(); 2];
         }
         tail.fill(Cell::default());
+        let len = cells.len();
+        self.set_default_tail(len);
     }
 
     fn last_text_col(&self) -> Option<usize> {
@@ -491,7 +521,9 @@ impl Line {
         if self.untouched() || (self.blank && self.cells().first().is_none_or(Cell::is_default)) {
             return 0;
         }
-        self.iter().rposition(|c| !c.is_default()).map_or(0, |i| i + 1)
+        let cells = self.cells();
+        let end = cells.len() - usize::from(self.blank_tail);
+        cells[..end].iter().rposition(|c| !c.is_default()).map_or(0, |i| i + 1)
     }
 
     /// store a row leaving the screen for history as packed style runs. a
@@ -937,6 +969,7 @@ fn blank_line(cols: usize) -> Line {
     Line {
         blank: true,
         wrapped: false,
+        blank_tail: 0,
         untouched_cols: cols as u32,
         cells: OnceCell::new(),
         packed: None,
@@ -1005,13 +1038,13 @@ fn is_hint(t: &str) -> bool {
 
 pub(crate) fn char_width(c: char) -> usize {
     let cp = c as u32;
-    // fast path: printable ASCII is width 1 and dominates shell output — return
-    // before the ~38 combining/wide range checks below
-    if (0x20..0x7f).contains(&cp) {
-        return 1;
-    }
-    if cp == 0 {
-        return 0;
+    // fast path: common letters, box drawing and CJK make up nearly all
+    // output, so return before the ~38 combining/wide range checks below
+    match cp {
+        0 => return 0,
+        1..0x300 | 0x370..0x483 | 0xE01..0xE31 | 0x2500..0x25FD => return 1,
+        0x3041..=0x33FF | 0x4E00..=0x9FFF | 0xAC00..=0xD7A3 => return 2,
+        _ => {}
     }
     // zero-width: combining marks, joiners, variation selectors
     if matches!(cp,
@@ -2575,6 +2608,44 @@ impl Grid {
         self.cursor.col = self.cursor.col.min(self.cols - 1);
     }
 
+    /// put_char for each byte of a run of printable ASCII
+    pub fn put_ascii(&mut self, mut run: &[u8]) {
+        while let Some(&first) = run.first() {
+            let mut n = self.store_ascii(run);
+            if n == 0 {
+                self.put_char(char::from(first));
+                n = 1;
+            }
+            run = &run[n..];
+        }
+    }
+
+    /// store the start of a run up to the last column, and return how much of
+    /// it. 0 when the next char wraps, inserts, or can change the cell before
+    fn store_ascii(&mut self, run: &[u8]) -> usize {
+        let Cursor { row, col, fg, bg, attrs, link, wrap_pending, .. } = self.cursor;
+        let n = run.len().min((self.cols - 1).saturating_sub(col));
+        if n == 0 || wrap_pending || self.insert_mode {
+            return 0;
+        }
+        let line = self.lines[row].cells_up_to(col + n);
+        let joins_next =
+            |cell: &Cell| cell.cluster != 0 && self.clusters.get(cell.cluster as usize).is_some_and(|s| s.ends_with('\u{200D}'));
+        if line[col].c == '\0' || (col > 0 && (line[col - 1].c == '\0' || joins_next(&line[col - 1]))) {
+            return 0;
+        }
+        let space = Cell { c: ' ', fg, bg, attrs, link, cluster: 0 };
+        // the run ends on the lead of a wide pair: blank its continuation
+        if line[col + n].c == '\0' {
+            line[col + n] = space;
+        }
+        for (cell, &b) in line[col..col + n].iter_mut().zip(run) {
+            *cell = Cell { c: char::from(b), ..space };
+        }
+        self.cursor.col += n;
+        n
+    }
+
     pub fn put_char(&mut self, c: char) {
         let w = char_width(c);
         // zero-width (combining marks, ZWJ, variation selectors): fold into the
@@ -2616,7 +2687,7 @@ impl Grid {
         let cols = self.cols;
         let (fg, bg, attrs, link) = (self.cursor.fg, self.cursor.bg, self.cursor.attrs, self.cursor.link);
         let space = Cell { c: ' ', fg, bg, attrs, link, cluster: 0 };
-        let line: &mut [Cell] = &mut self.lines[row];
+        let line = self.lines[row].cells_up_to(col + w);
         // reconcile a wide pair we're partially overwriting so no orphan lead or
         // continuation cell is left behind to render as a phantom gap
         if col + 1 < cols && line[col + 1].c == '\0' {
@@ -2781,6 +2852,7 @@ impl Grid {
                     // every cell is default again, as after reset_blank
                     line.wrapped = false;
                     line.blank = true;
+                    line.set_default_tail(cols);
                 } else {
                     *line = blank_line(cols);
                 }
@@ -2877,8 +2949,13 @@ impl Grid {
         let blank = self.blank_cell();
         let line = &mut self.lines[self.cursor.row];
         if !line.already_blank(&blank) {
-            line.cells_mut()[range.clone()].fill(blank);
-            line.blank = range == (0..line.len());
+            let len = line.len();
+            let tail = line.default_tail();
+            let clears_end = range.end == len && blank.is_default();
+            let end = if clears_end { range.start.max(len - tail) } else { range.end };
+            line.cells_mut()[range.start..end].fill(blank);
+            line.blank = range == (0..len);
+            line.set_default_tail(if clears_end { tail.max(range.len()) } else { tail.min(len - range.end) });
         }
     }
 
@@ -3401,6 +3478,48 @@ mod tests {
         materialized.put_char('Q');
         assert_eq!(g.lines, materialized.lines);
         assert_eq!(g.to_vt(5000), materialized.to_vt(5000));
+    }
+
+    #[test]
+    fn feeding_runs_matches_the_parser_at_every_split() {
+        const PIECES: [&[u8]; 39] = [
+            b"plain words", b" ", b"x", b"\r\n", b"\n", b"\r", b"\t", b"\x08", b"\x7f", b"\x0e", b"\x0f",
+            "\u{e9}t\u{e9}".as_bytes(), "\u{4f60}\u{597d}".as_bytes(), "e\u{301}\u{323}".as_bytes(),
+            "\u{2764}\u{fe0f}\u{200d}".as_bytes(), "\u{1f469}\u{200d}".as_bytes(),
+            b"caf\xe9 au lait", b"\xf0\x9f", b"\xff",
+            b"\x1b[1;31m", b"\x1b[48;2;1;2;3m", b"\x1b[m", b"\x1b[K", b"\x1b[1K", b"\x1b[2K", b"\x1b[2;4H", b"\x1b[J",
+            b"\x1b[4h", b"\x1b[4l", b"\x1b[?7l", b"\x1b[?7h", b"\x1b[3b", b"\x1b(0", b"\x1b(B",
+            b"\x1b]0;title\x07", b"\x1b]8;;http://a.b\x1b\\", b"\x1bPignored\x1b\\", b"\x1b[3\x18\x1b[m", b"\x1b[4\x1b[5X",
+        ];
+        let mut state = 7u32;
+        let mut pick = |n: usize| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) as usize % n
+        };
+        for _ in 0..400 {
+            let mut fed = crate::term::Terminal::new(4, 13);
+            let mut direct = crate::term::Terminal::new(4, 13);
+            let (mut p, mut q) = (vte::Parser::new(), vte::Parser::new());
+            for _ in 0..30 {
+                let bytes: Vec<u8> = (0..pick(6)).flat_map(|_| PIECES[pick(PIECES.len())]).copied().collect();
+                for chunk in bytes.chunks(1 + pick(24)) {
+                    fed.feed(&mut p, chunk);
+                }
+                q.advance(&mut direct, &bytes);
+                if pick(20) == 0 {
+                    let cols = 1 + pick(20);
+                    fed.resize(4, cols);
+                    direct.resize(4, cols);
+                }
+                let (a, b) = (&fed.grid, &direct.grid);
+                assert!(a.lines == b.lines && a.scrollback == b.scrollback, "{}", bytes.escape_ascii());
+                assert_eq!(format!("{:?}", a.cursor), format!("{:?}", b.cursor));
+                for line in &a.lines {
+                    let used = line.iter().rposition(|c| *c != Cell::default()).map_or(0, |i| i + 1);
+                    assert_eq!(line.used_len(), used, "{}", bytes.escape_ascii());
+                }
+            }
+        }
     }
 
     #[test]

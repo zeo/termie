@@ -65,7 +65,11 @@ const MAX_RESTORED_LINES: usize = 5_000;
 const MAX_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 const MAX_LOCAL_PLUGIN_MANIFEST_BYTES: usize = 64 * 1024;
 const MAX_LOCAL_PLUGINS: usize = 128;
-const MAX_PENDING_PTY_OUTPUT_EVENTS: usize = 64;
+/// shell output read ahead of the ui thread. bytes, not reads: a linux pty
+/// hands out at most 4 KiB a read, and 64 of those run dry within one frame
+const MAX_PENDING_PTY_OUTPUT_BYTES: usize = 1024 * 1024;
+/// what the smallest read is charged, bounding the events those bytes make
+const MIN_PTY_OUTPUT_CHARGE: usize = 1024;
 const MAX_PENDING_PLUGIN_EVENTS: usize = 16;
 const MAX_PENDING_LAUNCH_EVENTS: usize = 16;
 const MAX_PLUGIN_SUBSCRIPTIONS_PER_PLUGIN: usize = 64;
@@ -90,6 +94,7 @@ struct EventBudget {
 
 struct EventPermit {
     budget: Arc<EventBudget>,
+    cost: usize,
 }
 
 impl EventBudget {
@@ -101,21 +106,21 @@ impl EventBudget {
         })
     }
 
-    fn acquire(self: &Arc<Self>) -> EventPermit {
+    fn acquire(self: &Arc<Self>, cost: usize) -> EventPermit {
         let mut pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        while *pending >= self.limit {
+        while *pending + cost > self.limit {
             pending = self.drained.wait(pending).unwrap_or_else(|poisoned| poisoned.into_inner());
         }
-        *pending += 1;
-        EventPermit { budget: Arc::clone(self) }
+        *pending += cost;
+        EventPermit { budget: Arc::clone(self), cost }
     }
 }
 
 impl Drop for EventPermit {
     fn drop(&mut self) {
         let mut pending = self.budget.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        *pending = pending.saturating_sub(1);
-        self.budget.drained.notify_one();
+        *pending = pending.saturating_sub(self.cost);
+        self.budget.drained.notify_all();
     }
 }
 
@@ -3406,7 +3411,7 @@ fn unshifted_char(event: &winit::event::KeyEvent) -> Option<char> {
 /// callback) and the remaining bytes flow to the terminal unchanged
 fn pump_bytes(pane: &mut Pane, bytes: &[u8]) {
     let (pass, imgs) = pane.apc.feed(bytes);
-    pane.parser.advance(&mut pane.term, pass);
+    pane.term.feed(&mut pane.parser, pass);
     // images are rare; only walk the list when the scanner actually split one out
     if !imgs.is_empty() {
         for cmd in pane.apc.drain_commands() {
@@ -4616,18 +4621,18 @@ fn restorable_vt(saved: &str) -> std::borrow::Cow<'_, str> {
 /// with a dim line marking where the old session ends
 fn restore_buffer(pane: &mut Pane, saved: &str) {
     let bytes = restorable_vt(saved);
-    pane.parser.advance(&mut pane.term, bytes.as_bytes());
+    pane.term.feed(&mut pane.parser, bytes.as_bytes());
     if !bytes.is_empty() && !bytes.ends_with('\n') {
-        pane.parser.advance(&mut pane.term, b"\r\n");
+        pane.term.feed(&mut pane.parser, b"\r\n");
     }
-    pane.parser.advance(&mut pane.term, b"\x1b[0;2mrestored from the last session\x1b[0m\r\n");
+    pane.term.feed(&mut pane.parser, b"\x1b[0;2mrestored from the last session\x1b[0m\r\n");
     // conpty paints its own screen from the top row, so the restored lines
     // move up into history before the shell starts drawing
     #[cfg(windows)]
     {
         let rows = pane.term.grid.rows;
-        pane.parser.advance(&mut pane.term, &vec![b'\n'; rows]);
-        pane.parser.advance(&mut pane.term, b"\x1b[H");
+        pane.term.feed(&mut pane.parser, &vec![b'\n'; rows]);
+        pane.term.feed(&mut pane.parser, b"\x1b[H");
     }
 }
 
@@ -4954,7 +4959,7 @@ impl App {
         let kwin_drag_bridge = win::KwinDragBridge::new(proxy.clone());
         App {
             proxy,
-            pty_output_budget: EventBudget::new(MAX_PENDING_PTY_OUTPUT_EVENTS),
+            pty_output_budget: EventBudget::new(MAX_PENDING_PTY_OUTPUT_BYTES),
             kitty_demo_pending: cli.kitty_demo,
             cli,
             #[cfg(windows)]
@@ -5435,7 +5440,7 @@ impl App {
         let budget = Arc::clone(&self.pty_output_budget);
         pane.pty.start_reader(move |msg| match msg {
             PtyMsg::Output(b) => {
-                let permit = budget.acquire();
+                let permit = budget.acquire(b.len().max(MIN_PTY_OUTPUT_CHARGE));
                 let _ = proxy.send_event(UserEvent::Pty { id, bytes: b, _permit: permit });
             }
             PtyMsg::Exited => {
@@ -5750,7 +5755,7 @@ impl App {
             let proxy = self.proxy.clone();
             let budget = EventBudget::new(MAX_PENDING_PLUGIN_EVENTS);
             let on_msg = move |msg| {
-                let permit = budget.acquire();
+                let permit = budget.acquire(1);
                 let _ = proxy.send_event(UserEvent::Plugin { id: idx, msg, _permit: permit });
             };
             // on sandbox failure, skip the plugin instead of running it unconfined
@@ -14683,7 +14688,7 @@ fn main() -> Result<()> {
                         .unwrap_or_else(|_| "error: termie didn't answer in time\n".into()),
                 );
             }
-            let permit = launch_budget.acquire();
+            let permit = launch_budget.acquire(1);
             launch_proxy.send_event(UserEvent::Launch { request, _permit: permit }).is_ok().then(String::new)
         });
     }
@@ -14884,12 +14889,13 @@ mod tests {
 
     #[test]
     fn pty_output_backpressure_releases_after_event_handling() {
-        let budget = EventBudget::new(MAX_PENDING_PTY_OUTPUT_EVENTS);
-        let mut permits: Vec<_> = (0..MAX_PENDING_PTY_OUTPUT_EVENTS).map(|_| budget.acquire()).collect();
+        const READ: usize = 32 * 1024;
+        let budget = EventBudget::new(MAX_PENDING_PTY_OUTPUT_BYTES);
+        let mut permits: Vec<_> = (0..MAX_PENDING_PTY_OUTPUT_BYTES / READ).map(|_| budget.acquire(READ)).collect();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let waiting_budget = Arc::clone(&budget);
         let worker = std::thread::spawn(move || {
-            tx.send(waiting_budget.acquire()).unwrap();
+            tx.send(waiting_budget.acquire(MIN_PTY_OUTPUT_CHARGE)).unwrap();
         });
         assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
         drop(permits.pop());
