@@ -404,8 +404,47 @@ fn ambient_interval_ms(timer: bool, tab_status: &[u8], reduced: bool) -> Option<
     if reduced {
         timer.then_some(1000)
     } else {
-        (timer || tab_status.contains(&1)).then_some(50)
+        (timer || tab_status.contains(&1)).then_some(BREATH_MS)
     }
+}
+
+const BREATH_MS: u64 = 50;
+
+/// a frame that differs from the last one in more quads than this is drawn whole
+const MAX_PATCHED: usize = 16;
+
+/// the quads that differ between two frames, or None when patching won't pay
+fn changed_quads(before: &[Instance], after: &[Instance]) -> Option<Vec<usize>> {
+    if before.len() != after.len() {
+        return None;
+    }
+    let differs = |i: &usize| bytemuck::bytes_of(&before[*i]) != bytemuck::bytes_of(&after[*i]);
+    let changed: Vec<usize> = (0..after.len()).filter(differs).take(MAX_PATCHED + 1).collect();
+    (changed.len() <= MAX_PATCHED).then_some(changed)
+}
+
+/// whole-pixel areas (left, top, right, bottom) covering the changed quads as
+/// they were and as they are now; close ones share one area
+fn damaged_areas(before: &[Instance], after: &[Instance], changed: &[usize], screen: [u32; 2]) -> Vec<[u32; 4]> {
+    let size = |a: [u32; 4]| (a[2] - a[0]) as u64 * (a[3] - a[1]) as u64;
+    let mut areas: Vec<[u32; 4]> = Vec::new();
+    for quad in changed.iter().flat_map(|&i| [&before[i], &after[i]]) {
+        let [left, top] = [0, 1].map(|n| (quad.pos[n].floor().max(0.0) as u32).min(screen[n]));
+        let [right, bottom] = [0, 1].map(|n| ((quad.pos[n] + quad.size[n]).ceil().max(0.0) as u32).min(screen[n]));
+        if right <= left || bottom <= top {
+            continue;
+        }
+        let mut area = [left, top, right, bottom];
+        while let Some((i, joined)) = areas.iter().enumerate().find_map(|(i, &b)| {
+            let joined = [area[0].min(b[0]), area[1].min(b[1]), area[2].max(b[2]), area[3].max(b[3])];
+            (size(joined) <= size(area) + size(b) + 4096).then_some((i, joined))
+        }) {
+            areas.swap_remove(i);
+            area = joined;
+        }
+        areas.push(area);
+    }
+    areas
 }
 
 /// the status bar's left cluster and command readout, fed by the app from the
@@ -1043,6 +1082,12 @@ pub struct Renderer {
     /// persistent CPU instance buffer reused across frames (cleared, not
     /// reallocated, each build) to avoid per-frame heap churn on the hot path
     scratch: Vec<Instance>,
+    /// what the last frame drew, kept only while a running command's dot
+    /// breathes so the next frame can redraw just what moved
+    shown: Vec<Instance>,
+    /// that frame's pixels, or an older frame's when the flag is off; made
+    /// once a small change has been seen
+    kept_frame: Option<(wgpu::Texture, bool)>,
     /// persistent pane-origin buffer reused across frames, same idea as scratch
     pane_scratch: Vec<PaneInfo>,
 
@@ -1275,6 +1320,12 @@ fn device_descriptor(label: &'static str) -> wgpu::DeviceDescriptor<'static> {
         },
         ..Default::default()
     }
+}
+
+/// copying a kept frame into the window needs the copy usage, which the gl
+/// backend's surfaces don't have
+fn surface_usage(caps: &wgpu::SurfaceCapabilities) -> wgpu::TextureUsages {
+    wgpu::TextureUsages::RENDER_ATTACHMENT | (caps.usages & wgpu::TextureUsages::COPY_DST)
 }
 
 enum AtlasRows {
@@ -1635,7 +1686,7 @@ impl Renderer {
         log::info!("surface format={format:?} alpha_mode={alpha_mode:?} transparent={transparent}");
 
         let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: surface_usage(&caps),
             format,
             width: size.width.max(1),
             height: size.height.max(1),
@@ -1724,6 +1775,7 @@ impl Renderer {
             .contains(&wgpu::CompositeAlphaMode::PreMultiplied);
         let mut config = self.config.clone();
         config.format = format;
+        config.usage = surface_usage(&caps);
         config.alpha_mode = if transparent {
             wgpu::CompositeAlphaMode::PreMultiplied
         } else {
@@ -1759,6 +1811,8 @@ impl Renderer {
         self.uploaded_screen = None;
         self.pipeline = gpu.pipeline;
         self.instance_buffer = gpu.instance_buffer;
+        self.shown = Vec::new();
+        self.kept_frame = None;
         self.instance_capacity = gpu.instance_capacity;
         self.atlas_texture = gpu.atlas_texture;
         self.color_texture = gpu.color_texture;
@@ -1856,6 +1910,8 @@ impl Renderer {
             instance_buffer,
             instance_capacity,
             scratch: Vec::new(),
+            shown: Vec::new(),
+            kept_frame: None,
             pane_scratch: Vec::new(),
             atlas,
             palette: Palette::from_theme(ThemeId::Instrument),
@@ -1983,6 +2039,8 @@ impl Renderer {
         }
         self.config.width = width;
         self.config.height = height;
+        self.shown = Vec::new();
+        self.kept_frame = None;
         if let Some(surface) = &self.surface {
             surface.configure(&self.device, &self.config);
         }
@@ -3501,7 +3559,8 @@ impl Renderer {
         }
     }
 
-    fn upload_atlas(&mut self) {
+    /// true when a texture was replaced, so uvs may point at other pixels than before
+    fn upload_atlas(&mut self) -> bool {
         let dim = self.atlas.dim;
         // A short strip covers the first emoji without a texture swap.
         // Grow vertically as needed; a repack can release unused rows.
@@ -3540,6 +3599,7 @@ impl Renderer {
         }
         Self::write_patches(&self.queue, &self.atlas_texture, std::mem::take(&mut self.atlas.mono_pending), 1);
         Self::write_patches(&self.queue, &self.color_texture, std::mem::take(&mut self.atlas.color_pending), 4);
+        resize_mono || resize_color
     }
 
     fn push_rect(out: &mut Vec<Instance>, x: f32, y: f32, w: f32, h: f32, rgb: Rgb, alpha: f32) {
@@ -6992,16 +7052,8 @@ impl Renderer {
         {
             self.recreate(w)?;
         }
-        let instances = self.build(panes, focused, maximized, bare);
-        self.atlas.release_frame_fonts();
-        self.upload_atlas();
-
-        self.reserve_instances(instances.len() as u64);
-        if !instances.is_empty() {
-            self.queue
-                .write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&instances));
-        }
-        self.upload_screen_uniform();
+        let before = std::mem::take(&mut self.shown);
+        let (instances, changed) = self.stage_frame(&before, panes, focused, maximized, bare);
 
         use wgpu::CurrentSurfaceTexture as Cst;
         if self.surface.is_none() {
@@ -7037,83 +7089,168 @@ impl Renderer {
         let Some(frame) = frame else {
             return Ok(());
         };
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-
-        // premultiplied clear: the empty field is the glassy warm-dark
-        let bg = self.palette.bg.to_linear_f32();
-        let a = self.bg_alpha as f64;
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("encoder"),
-            });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("cell-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: bg[0] as f64 * a,
-                            g: bg[1] as f64 * a,
-                            b: bg[2] as f64 * a,
-                            a,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-
-            if !instances.is_empty() {
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-                pass.set_bind_group(1, &self.atlas_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.instance_buffer.slice(..));
-                // clamp the drawn range to the live buffer capacity so a count vs
-                // buffer-size desync can never feed an oversized range to wgpu
-                // (which, with panic=abort, would take the process down)
-                let total = (instances.len() as u32).min(self.instance_capacity as u32);
-                match self.panel_clip {
-                    // everything up to `start` is the terminal/chrome + fixed panel
-                    // (full surface); the body after it is clipped to the panel
-                    Some((start, clip)) if start < total => {
-                        pass.draw(0..6, 0..start);
-                        let (w, h) = (self.config.width as f32, self.config.height as f32);
-                        let sx = clip[0].clamp(0.0, w);
-                        let sy = clip[1].clamp(0.0, h);
-                        let sw = ((clip[0] + clip[2]).min(w) - sx).max(0.0);
-                        let sh = ((clip[1] + clip[3]).min(h) - sy).max(0.0);
-                        if sw >= 1.0 && sh >= 1.0 {
-                            pass.set_scissor_rect(sx as u32, sy as u32, sw as u32, sh as u32);
-                            pass.draw(0..6, start..total);
-                            pass.set_scissor_rect(0, 0, self.config.width, self.config.height);
-                        } else {
-                            pass.draw(0..6, start..total);
-                        }
-                    }
-                    _ => pass.draw(0..6, 0..total),
-                }
-            }
-        }
-
-        self.queue.submit(std::iter::once(encoder.finish()));
+        self.draw_frame(&frame.texture, self.bg_alpha as f64, &before, &instances, changed);
         // on wayland this holds the next redraw request until the compositor
         // wants another frame, which it never does while the window is hidden
         if let Some(w) = &self.window {
             w.pre_present_notify();
         }
         self.queue.present(frame);
-        // hand the buffer back so its capacity is reused next frame
-        self.scratch = instances;
+        self.keep_instances(before, instances);
         Ok(())
+    }
+
+    /// build and upload the next frame; also lists the quads that differ from
+    /// `before` when redrawing just those is worth it
+    fn stage_frame(
+        &mut self,
+        before: &[Instance],
+        panes: &[PaneView],
+        focused: bool,
+        maximized: bool,
+        bare: bool,
+    ) -> (Vec<Instance>, Option<Vec<usize>>) {
+        let instances = self.build(panes, focused, maximized, bare);
+        self.atlas.release_frame_fonts();
+        let atlas_replaced = self.upload_atlas();
+        let mut changed = None;
+        if !self.patches_frames() {
+            self.kept_frame = None;
+        } else if !atlas_replaced && self.panel_clip.is_none() {
+            changed = changed_quads(before, &instances);
+        }
+        self.reserve_instances(instances.len() as u64);
+        if let Some(changed) = &changed {
+            for &i in changed {
+                let offset = i * std::mem::size_of::<Instance>();
+                self.queue.write_buffer(&self.instance_buffer, offset as u64, bytemuck::bytes_of(&instances[i]));
+            }
+        } else if !instances.is_empty() {
+            self.queue
+                .write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&instances));
+        }
+        self.upload_screen_uniform();
+        (instances, changed)
+    }
+
+    /// draw the staged frame into `target`: whole, or for a small change only
+    /// the damaged areas of the kept frame, which is then copied over
+    fn draw_frame(&mut self, target: &wgpu::Texture, clear_alpha: f64, before: &[Instance], instances: &[Instance], changed: Option<Vec<usize>>) {
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("encoder"),
+            });
+        if let Some(changed) = changed {
+            let (kept, current) = self.kept_frame.take().unwrap_or_else(|| {
+                let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("kept-frame"),
+                    size: target.size(),
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.config.format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                (texture, false)
+            });
+            let areas = current.then(|| damaged_areas(before, instances, &changed, [self.config.width, self.config.height]));
+            self.encode_cells(&mut encoder, &kept, clear_alpha, instances.len(), areas.as_deref());
+            encoder.copy_texture_to_texture(kept.as_image_copy(), target.as_image_copy(), target.size());
+            self.kept_frame = Some((kept, true));
+        } else {
+            self.encode_cells(&mut encoder, target, clear_alpha, instances.len(), None);
+            if let Some((_, current)) = &mut self.kept_frame {
+                *current = false;
+            }
+        }
+        self.queue.submit(std::iter::once(encoder.finish()));
+    }
+
+    /// hand the spare buffer back so its capacity is reused next frame
+    fn keep_instances(&mut self, before: Vec<Instance>, instances: Vec<Instance>) {
+        if self.patches_frames() {
+            self.scratch = before;
+            self.shown = instances;
+        } else {
+            self.scratch = instances;
+        }
+    }
+
+    /// a running command's dot repaints the window 20 times a second, often
+    /// with nothing else moving. any other time the kept frame isn't worth its
+    /// memory
+    fn patches_frames(&self) -> bool {
+        self.ambient_wake_ms() == Some(BREATH_MS) && self.config.usage.contains(wgpu::TextureUsages::COPY_DST)
+    }
+
+    /// draw the uploaded instances, over the pixels already there and only
+    /// inside `areas` when given
+    fn encode_cells(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::Texture, clear_alpha: f64, count: usize, areas: Option<&[[u32; 4]]>) {
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        // premultiplied clear: the empty field is the glassy warm-dark
+        let bg = self.palette.bg.to_linear_f32();
+        let clear = wgpu::Color {
+            r: bg[0] as f64 * clear_alpha,
+            g: bg[1] as f64 * clear_alpha,
+            b: bg[2] as f64 * clear_alpha,
+            a: clear_alpha,
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("cell-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: if areas.is_some() { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(clear) },
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        if count == 0 {
+            return;
+        }
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+        pass.set_bind_group(1, &self.atlas_bind_group, &[]);
+        pass.set_vertex_buffer(0, self.instance_buffer.slice(..));
+        // clamp the drawn range to the live buffer capacity so a count vs
+        // buffer-size desync can never feed an oversized range to wgpu
+        // (which, with panic=abort, would take the process down)
+        let total = (count as u32).min(self.instance_capacity as u32);
+        if let Some(areas) = areas {
+            for &[left, top, right, bottom] in areas {
+                pass.set_scissor_rect(left, top, right - left, bottom - top);
+                pass.draw(0..6, 0..total);
+            }
+            return;
+        }
+        match self.panel_clip {
+            // everything up to `start` is the terminal/chrome + fixed panel
+            // (full surface); the body after it is clipped to the panel
+            Some((start, clip)) if start < total => {
+                pass.draw(0..6, 0..start);
+                let (w, h) = (self.config.width as f32, self.config.height as f32);
+                let sx = clip[0].clamp(0.0, w);
+                let sy = clip[1].clamp(0.0, h);
+                let sw = ((clip[0] + clip[2]).min(w) - sx).max(0.0);
+                let sh = ((clip[1] + clip[3]).min(h) - sy).max(0.0);
+                if sw >= 1.0 && sh >= 1.0 {
+                    pass.set_scissor_rect(sx as u32, sy as u32, sw as u32, sh as u32);
+                    pass.draw(0..6, start..total);
+                    pass.set_scissor_rect(0, 0, self.config.width, self.config.height);
+                } else {
+                    pass.draw(0..6, start..total);
+                }
+            }
+            _ => pass.draw(0..6, 0..total),
+        }
     }
 
     fn upload_screen_uniform(&mut self) {
@@ -7172,7 +7309,7 @@ impl Renderer {
     ) -> Renderer {
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
         let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
             format,
             width: width.max(1),
             height: height.max(1),
@@ -7204,7 +7341,7 @@ impl Renderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let bpr = padded_bytes_per_row(width);
@@ -7236,77 +7373,23 @@ impl Renderer {
     /// render one frame offscreen and read it back as tightly packed rgba
     #[cfg(any(test, debug_assertions))]
     pub fn render_rgba(&mut self, panes: &[PaneView], focused: bool, maximized: bool, bare: bool) -> std::io::Result<Vec<u8>> {
-        use std::io::Error;
-        let instances = self.build(panes, focused, maximized, bare);
-        self.atlas.release_frame_fonts();
-        self.upload_atlas();
-
-        self.reserve_instances(instances.len() as u64);
-        if !instances.is_empty() {
-            self.queue
-                .write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&instances));
-        }
-        self.upload_screen_uniform();
-
-        let (width, height) = (self.config.width, self.config.height);
-        let Some((target, readback)) = self.offscreen.as_ref() else {
-            return Err(Error::other("render_png needs a headless renderer"));
+        let Some((target, _)) = self.offscreen.clone() else {
+            return Err(std::io::Error::other("render_png needs a headless renderer"));
         };
-        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-        let bg = self.palette.bg.to_linear_f32();
+        let before = std::mem::take(&mut self.shown);
+        let (instances, changed) = self.stage_frame(&before, panes, focused, maximized, bare);
+        self.draw_frame(&target, 1.0, &before, &instances, changed);
+        self.keep_instances(before, instances);
+        Ok(self.read_offscreen())
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    fn read_offscreen(&self) -> Vec<u8> {
+        let (target, readback) = self.offscreen.as_ref().expect("a headless renderer");
+        let (width, height) = (self.config.width, self.config.height);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("offscreen-encoder") });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("offscreen-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: bg[0] as f64,
-                            g: bg[1] as f64,
-                            b: bg[2] as f64,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            if !instances.is_empty() {
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-                pass.set_bind_group(1, &self.atlas_bind_group, &[]);
-                pass.set_vertex_buffer(0, self.instance_buffer.slice(..));
-                // mirror the live render's settings-body scissor so a scrolled
-                // settings panel clips in the capture instead of overflowing
-                let total = instances.len() as u32;
-                match self.panel_clip {
-                    Some((start, clip)) if start < total => {
-                        pass.draw(0..6, 0..start);
-                        let (w, h) = (self.config.width as f32, self.config.height as f32);
-                        let sx = clip[0].clamp(0.0, w);
-                        let sy = clip[1].clamp(0.0, h);
-                        let sw = ((clip[0] + clip[2]).min(w) - sx).max(0.0);
-                        let sh = ((clip[1] + clip[3]).min(h) - sy).max(0.0);
-                        if sw >= 1.0 && sh >= 1.0 {
-                            pass.set_scissor_rect(sx as u32, sy as u32, sw as u32, sh as u32);
-                            pass.draw(0..6, start..total);
-                            pass.set_scissor_rect(0, 0, self.config.width, self.config.height);
-                        } else {
-                            pass.draw(0..6, start..total);
-                        }
-                    }
-                    _ => pass.draw(0..6, 0..total),
-                }
-            }
-        }
         let bpr = padded_bytes_per_row(width);
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
@@ -7340,8 +7423,7 @@ impl Renderer {
         }
         drop(data);
         readback.unmap();
-        self.scratch = instances;
-        Ok(rgba)
+        rgba
     }
 }
 
@@ -7478,6 +7560,27 @@ mod tests {
         assert_eq!(width(300.0, 560.0, 3.0), 512.0);
         assert_eq!(width(1300.0, 560.0, 3.0), 512.0);
         assert_eq!(width(300.0, 0.0, 3.0), 0.0);
+    }
+
+    #[test]
+    fn damage_covers_old_and_new_quads_and_joins_close_ones() {
+        let quad = |x: f32, y: f32| {
+            let mut out = Vec::new();
+            Renderer::push_rect(&mut out, x, y, 8.5, 10.0, super::Rgb::new(1, 2, 3), 1.0);
+            out[0]
+        };
+        let before = [quad(10.0, 10.0), quad(500.0, 300.0), quad(0.0, 0.0), quad(-20.0, 5.0)];
+        let mut after = before;
+        after[0] = quad(20.0, 10.0);
+        after[1] = quad(500.0, 395.5);
+        after[3] = quad(-4.0, 5.0);
+        let changed = super::changed_quads(&before, &after).unwrap();
+        assert_eq!(changed, [0, 1, 3]);
+        assert_eq!(super::damaged_areas(&before, &after, &changed, [640, 400]), [[500, 300, 509, 400], [0, 5, 29, 20]]);
+        assert_eq!(super::changed_quads(&before, &before), Some(Vec::new()));
+        assert_eq!(super::changed_quads(&before, &after[1..]), None);
+        let [old, new] = [0.0, 1.0].map(|y| vec![quad(0.0, y); super::MAX_PATCHED + 1]);
+        assert_eq!(super::changed_quads(&old, &new), None);
     }
 
     #[test]
@@ -8379,6 +8482,42 @@ mod gpu_tests {
         let individual = r.render_rgba(&[pane], true, false, false).unwrap();
         assert!(r.scratch.len() > count);
         assert!(individual == merged);
+    }
+
+    #[test]
+    fn patched_frames_match_whole_ones() {
+        let Some((mut r, _guard)) = super::headless_for_tests(960, 320, 1.25) else {
+            return;
+        };
+        r.settle_reveal();
+        r.set_cursor_blink(false);
+        r.set_tabs(vec!["build".into(), "logs".into()], 0);
+        r.set_tab_status(vec![1, 1]);
+        let rect = r.content_rect();
+        let (_, _, cols, rows) = r.pane_metrics(rect);
+        let mut term = super::Terminal::new(rows, cols);
+        let mut parser = vte::Parser::new();
+        parser.advance(&mut term, b"cargo build\r\n\x1b[44m compiling \x1b[0m => 10%");
+        let mut patched = 0;
+        for step in ["", "", "\x1b[4D2", "\x1b[5;60H", "\x1b[7;9H", "\u{e9}", " still going", "", ""] {
+            parser.advance(&mut term, step.as_bytes());
+            r.start = r.start.checked_sub(std::time::Duration::from_millis(230)).unwrap();
+            let panes = [super::PaneView {
+                term: &term, rect, focused: true, sel: None, flash: 0.0, link: None,
+                theme: None, status: 1, preedit: None,
+            }];
+            let frame = r.render_rgba(&panes, true, false, false).unwrap();
+            patched += usize::from(r.kept_frame.as_ref().is_some_and(|(_, current)| *current));
+            let (target, _) = r.offscreen.clone().unwrap();
+            let (shown, kept) = (r.shown.clone(), r.kept_frame.take());
+            r.draw_frame(&target, 1.0, &[], &shown, None);
+            r.kept_frame = kept;
+            assert!(r.read_offscreen() == frame, "after {step:?}");
+        }
+        assert!(patched >= 5, "{patched}");
+        r.set_tab_status(vec![0, 0]);
+        r.render_rgba(&[], true, false, false).unwrap();
+        assert!(r.kept_frame.is_none() && r.shown.is_empty());
     }
 
     #[test]
