@@ -7105,6 +7105,11 @@ impl Renderer {
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
+        // on wayland this holds the next redraw request until the compositor
+        // wants another frame, which it never does while the window is hidden
+        if let Some(w) = &self.window {
+            w.pre_present_notify();
+        }
         self.queue.present(frame);
         // hand the buffer back so its capacity is reused next frame
         self.scratch = instances;

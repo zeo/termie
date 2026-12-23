@@ -5536,6 +5536,20 @@ impl App {
         }
     }
 
+    /// paint without the redraw request's trip through the event loop. wayland
+    /// always takes that trip: a compositor sends a hidden window no frame
+    /// callbacks, so a present there would block the event loop, and every
+    /// shell with it, until the window shows again
+    fn paint_inline(&mut self) {
+        let wayland = self.pw.window.as_ref().and_then(|w| w.window_handle().ok())
+            .is_some_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Wayland(_)));
+        if wayland {
+            self.redraw();
+        } else {
+            self.paint();
+        }
+    }
+
     /// Broadcast input is process-wide, even when a satellite is swapped into
     /// self.pw. Keep every window's indicator synchronized with that one mode.
     fn toggle_broadcast(&mut self) {
@@ -11464,7 +11478,7 @@ impl App {
                     r.resize(size.width, size.height);
                 }
                 self.relayout_all();
-                self.paint();
+                self.paint_inline();
             }
             WindowEvent::Moved(_) => {
                 if let Some(window) = self.pw.window.as_ref() {
@@ -11479,7 +11493,7 @@ impl App {
                     r.set_scale(scale_factor as f32);
                 }
                 self.relayout_all();
-                self.paint();
+                self.paint_inline();
             }
             WindowEvent::ModifiersChanged(m) => self.on_modifiers_changed(m.state()),
             WindowEvent::KeyboardInput { event: ke, .. } => {
@@ -11521,7 +11535,7 @@ impl App {
                         self.write_to_focused(&bytes);
                     }
                 }
-                self.paint();
+                self.paint_inline();
             }
             WindowEvent::ThemeChanged(_) => {
                 // the windows light/dark setting flipped; under theme=auto
@@ -11567,7 +11581,7 @@ impl App {
                             && p.term.focus_events {
                                 p.pty.write(if f { b"\x1b[I" } else { b"\x1b[O" });
                             }
-                self.paint();
+                self.paint_inline();
             }
             WindowEvent::Ime(ime) => self.on_ime(ime),
             // torn-off windows get the same mouse handling as the main window —
@@ -14372,7 +14386,7 @@ impl ApplicationHandler<UserEvent> for App {
             if !minimized {
                 self.pty_dirty = false;
                 if self.persisted.inline_paint {
-                    self.paint();
+                    self.paint_inline();
                 } else {
                     self.redraw();
                 }
