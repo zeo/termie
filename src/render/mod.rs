@@ -7,6 +7,7 @@ pub mod tokens;
 pub mod preview;
 
 use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -410,25 +411,51 @@ fn ambient_interval_ms(timer: bool, tab_status: &[u8], reduced: bool) -> Option<
 
 const BREATH_MS: u64 = 50;
 
-/// a frame that differs from the last one in more quads than this is drawn whole
-const MAX_PATCHED: usize = 16;
+/// a frame that drops and adds more quads than this is drawn whole
+const MAX_PATCHED: usize = 256;
 
-/// the quads that differ between two frames, or None when patching won't pay
-fn changed_quads(before: &[Instance], after: &[Instance]) -> Option<Vec<usize>> {
-    if before.len() != after.len() {
+/// every quad is drawn again for each damaged area, which costs about as much
+/// as shading this many pixels
+const AREA_COST: u64 = 16384;
+
+/// the runs of quads that differ between two frames, as they were and as they
+/// are now, or None when patching won't pay. the quads between runs are the
+/// same ones in the same order
+fn changed_quads(before: &[Instance], after: &[Instance]) -> Option<Vec<[Range<usize>; 2]>> {
+    if before.is_empty() {
         return None;
     }
-    let differs = |i: &usize| bytemuck::bytes_of(&before[*i]) != bytemuck::bytes_of(&after[*i]);
-    let changed: Vec<usize> = (0..after.len()).filter(differs).take(MAX_PATCHED + 1).collect();
-    (changed.len() <= MAX_PATCHED).then_some(changed)
+    let same = |i: usize, j: usize| match (before.get(i), after.get(j)) {
+        (Some(old), Some(new)) => bytemuck::bytes_of(old) == bytemuck::bytes_of(new),
+        _ => i == before.len() && j == after.len(),
+    };
+    let mut runs = Vec::new();
+    let (mut i, mut j, mut left) = (0, 0, MAX_PATCHED);
+    loop {
+        while i < before.len() && same(i, j) {
+            i += 1;
+            j += 1;
+        }
+        if same(i, j) {
+            return Some(runs);
+        }
+        let (dropped, added) = (1..=left)
+            .flat_map(|n| (0..=n).map(move |dropped| (dropped, n - dropped)))
+            .find(|&(dropped, added)| same(i + dropped, j + added))?;
+        runs.push([i..i + dropped, j..j + added]);
+        i += dropped;
+        j += added;
+        left -= dropped + added;
+    }
 }
 
 /// whole-pixel areas (left, top, right, bottom) covering the changed quads as
-/// they were and as they are now; close ones share one area
-fn damaged_areas(before: &[Instance], after: &[Instance], changed: &[usize], screen: [u32; 2]) -> Vec<[u32; 4]> {
+/// they were and as they are now; close ones share one area. None when drawing
+/// the whole frame costs less
+fn damaged_areas(before: &[Instance], after: &[Instance], changed: &[[Range<usize>; 2]], screen: [u32; 2]) -> Option<Vec<[u32; 4]>> {
     let size = |a: [u32; 4]| (a[2] - a[0]) as u64 * (a[3] - a[1]) as u64;
     let mut areas: Vec<[u32; 4]> = Vec::new();
-    for quad in changed.iter().flat_map(|&i| [&before[i], &after[i]]) {
+    for quad in changed.iter().flat_map(|[old, new]| before[old.clone()].iter().chain(&after[new.clone()])) {
         let [left, top] = [0, 1].map(|n| (quad.pos[n].floor().max(0.0) as u32).min(screen[n]));
         let [right, bottom] = [0, 1].map(|n| ((quad.pos[n] + quad.size[n]).ceil().max(0.0) as u32).min(screen[n]));
         if right <= left || bottom <= top {
@@ -437,14 +464,15 @@ fn damaged_areas(before: &[Instance], after: &[Instance], changed: &[usize], scr
         let mut area = [left, top, right, bottom];
         while let Some((i, joined)) = areas.iter().enumerate().find_map(|(i, &b)| {
             let joined = [area[0].min(b[0]), area[1].min(b[1]), area[2].max(b[2]), area[3].max(b[3])];
-            (size(joined) <= size(area) + size(b) + 4096).then_some((i, joined))
+            (size(joined) <= size(area) + size(b) + AREA_COST).then_some((i, joined))
         }) {
             areas.swap_remove(i);
             area = joined;
         }
         areas.push(area);
     }
-    areas
+    let cost: u64 = areas.iter().map(|&a| size(a) + AREA_COST).sum();
+    (cost * 2 <= screen[0] as u64 * screen[1] as u64).then_some(areas)
 }
 
 /// the status bar's left cluster and command readout, fed by the app from the
@@ -1085,9 +1113,11 @@ pub struct Renderer {
     /// what the last frame drew, kept only while a running command's dot
     /// breathes so the next frame can redraw just what moved
     shown: Vec<Instance>,
-    /// that frame's pixels, or an older frame's when the flag is off; made
-    /// once a small change has been seen
-    kept_frame: Option<(wgpu::Texture, bool)>,
+    /// that frame's pixels, and how many whole frames in a row it ends. the
+    /// first is drawn here as well, ready for the next small change; from the
+    /// second on they go straight to the window and leave this stale. made once
+    /// a small change has been seen
+    kept_frame: Option<(wgpu::Texture, u8)>,
     /// persistent pane-origin buffer reused across frames, same idea as scratch
     pane_scratch: Vec<PaneInfo>,
 
@@ -2025,12 +2055,15 @@ impl Renderer {
     }
 
     /// grow the gpu instance buffer to the next power of two that holds
-    /// `needed`, so it tracks what frames draw instead of the grid's cell count
-    fn reserve_instances(&mut self, needed: u64) {
-        if needed > self.instance_capacity {
+    /// `needed`, so it tracks what frames draw instead of the grid's cell count.
+    /// true when the buffer is a new, empty one
+    fn reserve_instances(&mut self, needed: u64) -> bool {
+        let grow = needed > self.instance_capacity;
+        if grow {
             self.instance_capacity = needed.next_power_of_two();
             self.instance_buffer = instance_buffer(&self.device, self.instance_capacity);
         }
+        grow
     }
 
     pub fn resize(&mut self, width: u32, height: u32) -> (usize, usize) {
@@ -7053,7 +7086,7 @@ impl Renderer {
             self.recreate(w)?;
         }
         let before = std::mem::take(&mut self.shown);
-        let (instances, changed) = self.stage_frame(&before, panes, focused, maximized, bare);
+        let (instances, damage) = self.stage_frame(&before, panes, focused, maximized, bare);
 
         use wgpu::CurrentSurfaceTexture as Cst;
         if self.surface.is_none() {
@@ -7089,7 +7122,7 @@ impl Renderer {
         let Some(frame) = frame else {
             return Ok(());
         };
-        self.draw_frame(&frame.texture, self.bg_alpha as f64, &before, &instances, changed);
+        self.draw_frame(&frame.texture, self.bg_alpha as f64, instances.len(), damage.as_deref());
         // on wayland this holds the next redraw request until the compositor
         // wants another frame, which it never does while the window is hidden
         if let Some(w) = &self.window {
@@ -7100,8 +7133,8 @@ impl Renderer {
         Ok(())
     }
 
-    /// build and upload the next frame; also lists the quads that differ from
-    /// `before` when redrawing just those is worth it
+    /// build and upload the next frame; also lists the areas where it differs
+    /// from `before` when redrawing just those is worth it
     fn stage_frame(
         &mut self,
         before: &[Instance],
@@ -7109,7 +7142,7 @@ impl Renderer {
         focused: bool,
         maximized: bool,
         bare: bool,
-    ) -> (Vec<Instance>, Option<Vec<usize>>) {
+    ) -> (Vec<Instance>, Option<Vec<[u32; 4]>>) {
         let instances = self.build(panes, focused, maximized, bare);
         self.atlas.release_frame_fonts();
         let atlas_replaced = self.upload_atlas();
@@ -7119,30 +7152,39 @@ impl Renderer {
         } else if !atlas_replaced && self.panel_clip.is_none() {
             changed = changed_quads(before, &instances);
         }
-        self.reserve_instances(instances.len() as u64);
-        if let Some(changed) = &changed {
-            for &i in changed {
-                let offset = i * std::mem::size_of::<Instance>();
-                self.queue.write_buffer(&self.instance_buffer, offset as u64, bytemuck::bytes_of(&instances[i]));
+        let damage = changed
+            .as_ref()
+            .and_then(|changed| damaged_areas(before, &instances, changed, [self.config.width, self.config.height]));
+        let replaced = self.reserve_instances(instances.len() as u64);
+        let mut upload = 0..instances.len();
+        if let Some(changed) = &changed
+            && !replaced
+        {
+            upload.start = changed.first().map_or(instances.len(), |[_, new]| new.start);
+            if let Some([_, new]) = changed.last()
+                && before.len() == instances.len()
+            {
+                upload.end = new.end;
             }
-        } else if !instances.is_empty() {
-            self.queue
-                .write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&instances));
+        }
+        if !upload.is_empty() {
+            let offset = upload.start * std::mem::size_of::<Instance>();
+            self.queue.write_buffer(&self.instance_buffer, offset as u64, bytemuck::cast_slice(&instances[upload]));
         }
         self.upload_screen_uniform();
-        (instances, changed)
+        (instances, damage)
     }
 
-    /// draw the staged frame into `target`: whole, or for a small change only
-    /// the damaged areas of the kept frame, which is then copied over
-    fn draw_frame(&mut self, target: &wgpu::Texture, clear_alpha: f64, before: &[Instance], instances: &[Instance], changed: Option<Vec<usize>>) {
+    /// draw the `count` staged quads into `target`: whole, or for a small change
+    /// only the damaged areas of the kept frame, which is then copied over
+    fn draw_frame(&mut self, target: &wgpu::Texture, clear_alpha: f64, count: usize, damage: Option<&[[u32; 4]]>) {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("encoder"),
             });
-        if let Some(changed) = changed {
-            let (kept, current) = self.kept_frame.take().unwrap_or_else(|| {
+        if damage.is_some() || matches!(self.kept_frame, Some((_, 0))) {
+            let (kept, wholes) = self.kept_frame.take().unwrap_or_else(|| {
                 let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("kept-frame"),
                     size: target.size(),
@@ -7153,16 +7195,15 @@ impl Renderer {
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                     view_formats: &[],
                 });
-                (texture, false)
+                (texture, 2)
             });
-            let areas = current.then(|| damaged_areas(before, instances, &changed, [self.config.width, self.config.height]));
-            self.encode_cells(&mut encoder, &kept, clear_alpha, instances.len(), areas.as_deref());
+            self.encode_cells(&mut encoder, &kept, clear_alpha, count, damage.filter(|_| wholes < 2));
             encoder.copy_texture_to_texture(kept.as_image_copy(), target.as_image_copy(), target.size());
-            self.kept_frame = Some((kept, true));
+            self.kept_frame = Some((kept, u8::from(damage.is_none())));
         } else {
-            self.encode_cells(&mut encoder, target, clear_alpha, instances.len(), None);
-            if let Some((_, current)) = &mut self.kept_frame {
-                *current = false;
+            self.encode_cells(&mut encoder, target, clear_alpha, count, None);
+            if let Some((_, wholes)) = &mut self.kept_frame {
+                *wholes = 2;
             }
         }
         self.queue.submit(std::iter::once(encoder.finish()));
@@ -7377,8 +7418,8 @@ impl Renderer {
             return Err(std::io::Error::other("render_png needs a headless renderer"));
         };
         let before = std::mem::take(&mut self.shown);
-        let (instances, changed) = self.stage_frame(&before, panes, focused, maximized, bare);
-        self.draw_frame(&target, 1.0, &before, &instances, changed);
+        let (instances, damage) = self.stage_frame(&before, panes, focused, maximized, bare);
+        self.draw_frame(&target, 1.0, instances.len(), damage.as_deref());
         self.keep_instances(before, instances);
         Ok(self.read_offscreen())
     }
@@ -7575,12 +7616,17 @@ mod tests {
         after[1] = quad(500.0, 395.5);
         after[3] = quad(-4.0, 5.0);
         let changed = super::changed_quads(&before, &after).unwrap();
-        assert_eq!(changed, [0, 1, 3]);
-        assert_eq!(super::damaged_areas(&before, &after, &changed, [640, 400]), [[500, 300, 509, 400], [0, 5, 29, 20]]);
+        assert_eq!(changed, [[0..2, 0..2], [3..4, 3..4]]);
+        assert_eq!(super::damaged_areas(&before, &after, &changed, [640, 400]), Some(vec![[500, 300, 509, 400], [0, 5, 29, 20]]));
+        assert_eq!(super::damaged_areas(&before, &after, &changed, [100, 100]), None);
         assert_eq!(super::changed_quads(&before, &before), Some(Vec::new()));
-        assert_eq!(super::changed_quads(&before, &after[1..]), None);
-        let [old, new] = [0.0, 1.0].map(|y| vec![quad(0.0, y); super::MAX_PATCHED + 1]);
-        assert_eq!(super::changed_quads(&old, &new), None);
+        assert_eq!(super::changed_quads(&before, &after[1..]), Some(vec![[0..2, 0..1], [3..4, 2..3]]));
+        assert_eq!(super::changed_quads(&before[1..], &before), Some(vec![[0..0, 0..1]]));
+        assert_eq!(super::changed_quads(&before, &before[..3]), Some(vec![[3..4, 3..3]]));
+        assert_eq!(super::changed_quads(&[], &before), None);
+        let [old, new] = [0.0, 1.0].map(|y| vec![quad(0.0, y); super::MAX_PATCHED / 2 + 1]);
+        assert_eq!(super::changed_quads(&old, &new[1..]), None);
+        assert!(super::changed_quads(&old[1..], &new[1..]).is_some());
     }
 
     #[test]
@@ -8484,11 +8530,10 @@ mod gpu_tests {
         assert!(individual == merged);
     }
 
-    #[test]
-    fn patched_frames_match_whole_ones() {
-        let Some((mut r, _guard)) = super::headless_for_tests(960, 320, 1.25) else {
-            return;
-        };
+    /// feed `steps` to a running command's pane, compare each frame with a whole
+    /// redraw of it, and return the largest difference of a color channel and
+    /// how the kept frame was left after each step
+    fn draw_steps(r: &mut super::Renderer, steps: &[&str]) -> (u8, Vec<Option<u8>>) {
         r.settle_reveal();
         r.set_cursor_blink(false);
         r.set_tabs(vec!["build".into(), "logs".into()], 0);
@@ -8498,8 +8543,9 @@ mod gpu_tests {
         let mut term = super::Terminal::new(rows, cols);
         let mut parser = vte::Parser::new();
         parser.advance(&mut term, b"cargo build\r\n\x1b[44m compiling \x1b[0m => 10%");
-        let mut patched = 0;
-        for step in ["", "", "\x1b[4D2", "\x1b[5;60H", "\x1b[7;9H", "\u{e9}", " still going", "", ""] {
+        let mut off = 0;
+        let mut left = Vec::new();
+        for step in steps {
             parser.advance(&mut term, step.as_bytes());
             r.start = r.start.checked_sub(std::time::Duration::from_millis(230)).unwrap();
             let panes = [super::PaneView {
@@ -8507,17 +8553,46 @@ mod gpu_tests {
                 theme: None, status: 1, preedit: None,
             }];
             let frame = r.render_rgba(&panes, true, false, false).unwrap();
-            patched += usize::from(r.kept_frame.as_ref().is_some_and(|(_, current)| *current));
+            left.push(r.kept_frame.as_ref().map(|(_, wholes)| *wholes));
             let (target, _) = r.offscreen.clone().unwrap();
-            let (shown, kept) = (r.shown.clone(), r.kept_frame.take());
-            r.draw_frame(&target, 1.0, &[], &shown, None);
+            let kept = r.kept_frame.take();
+            r.draw_frame(&target, 1.0, r.shown.len(), None);
             r.kept_frame = kept;
-            assert!(r.read_offscreen() == frame, "after {step:?}");
+            off = r.read_offscreen().iter().zip(&frame).map(|(a, b)| a.abs_diff(*b)).fold(off, u8::max);
         }
-        assert!(patched >= 5, "{patched}");
+        (off, left)
+    }
+
+    #[test]
+    fn patched_frames_match_whole_ones() {
+        let Some((mut r, _guard)) = super::headless_for_tests(960, 320, 1.25) else {
+            return;
+        };
+        let steps = ["", "", "\x1b[4D2", "\x1b[5;60H", "\x1b[7;9H", "\u{e9}", " still going", "", ""];
+        let (off, left) = draw_steps(&mut r, &steps);
+        assert_eq!(off, 0);
+        assert!(left[1..].iter().all(|kept| *kept == Some(0)), "{left:?}");
         r.set_tab_status(vec![0, 0]);
         r.render_rgba(&[], true, false, false).unwrap();
         assert!(r.kept_frame.is_none() && r.shown.is_empty());
+    }
+
+    #[test]
+    fn inserted_and_removed_text_is_patched() {
+        let Some((mut r, _guard)) = super::headless_for_tests(960, 320, 1.25) else {
+            return;
+        };
+        let words = "the quick brown fox jumps over the lazy dog and runs off";
+        let full: String = (0..12).map(|i| format!("\x1b[{};1H{}", i + 1, &words[i..i + 44])).collect();
+        let steps = [
+            "", "\x1b[2;4H\x1b[2@go", "\x1b[2;1H\x1b[K\x1b[44m linking \x1b[0m => 95%, 3 left", "\x1b[2;3H\x1b[4P", "\x1b[2J", "",
+            &full, "", "\x1b[S", "\x1b[S", "\x1b[3;9Hx", "",
+        ];
+        let (off, left) = draw_steps(&mut r, &steps);
+        // a gradient row on a rounding edge may round the other way when only
+        // part of it is drawn
+        assert!(off <= 1, "{off}");
+        assert_eq!(left, [None, Some(0), Some(0), Some(0), Some(0), Some(0), Some(1), Some(0), Some(1), Some(2), Some(0), Some(0)]);
     }
 
     #[test]
