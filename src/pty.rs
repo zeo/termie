@@ -69,7 +69,7 @@ impl InputQueue {
     fn try_push_owned(&self, bytes: Vec<u8>) -> bool {
         let n = bytes.len();
         self.try_push_with(n, || {
-            if bytes.capacity() == n { bytes } else { bytes.as_slice().to_vec() }
+            if bytes.capacity() == n { bytes } else { bytes.to_vec() }
         })
     }
 

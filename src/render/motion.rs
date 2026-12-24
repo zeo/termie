@@ -69,7 +69,7 @@ pub fn blink_period() -> Option<f32> {
 }
 
 fn period(ms: u32, reduced: bool) -> Option<f32> {
-    (ms > 0 && !reduced).then(|| ms as f32 / 1000.0)
+    (ms > 0 && !reduced).then_some(ms as f32 / 1000.0)
 }
 
 /// linear 0..1 progress of a timer of `dur` seconds started at `since`
