@@ -2,4 +2,4 @@ blank_issues_enabled: true
 contact_links:
   - name: Security vulnerability
     url: https://github.com/zeo/termie/security/advisories/new
-    about: Report security issues privately via a GitHub advisory — see SECURITY.md. Please don't open a public issue for them.
+    about: Report security issues privately through a GitHub advisory (see SECURITY.md). Please don't open a public issue for them.

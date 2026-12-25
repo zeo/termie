@@ -1,6 +1,6 @@
 # Contributing to termie
 
-termie runs on Windows and Linux. Bug reports, clear repros, and focused pull requests are all welcome.
+Bug reports with a clear repro and small pull requests are welcome.
 
 ## Building
 
@@ -25,18 +25,18 @@ target\debug\termie.exe --shell cmd --drive tests\drive\first-prompt.txt
 
 On a machine without a GPU adapter, the GPU and chrome snapshot tests pass without running and print a note saying so.
 
-Plugins live in their own repo — [`zeo/termie-plugins`](https://github.com/zeo/termie-plugins) — which is also where you add or change one (see its `CONTRIBUTING.md`).
+To add or change a plugin, go to [`zeo/termie-plugins`](https://github.com/zeo/termie-plugins) and see its `CONTRIBUTING.md`.
 
 ## House style
 
-- **No rustfmt.** termie keeps its own source layout, and CI does not run `cargo fmt`. Don't reformat files you aren't otherwise changing — match the surrounding style.
-- **Keep the build warning-clean.** `cargo clippy --all-targets` passes with no warnings today. Keep it that way.
-- Prefer the standard library and existing dependencies over pulling in new ones; a new production dependency needs a real reason.
-- Comments explain why, not what — skip the ones that just restate the code.
+- Don't run rustfmt. termie keeps its own source layout and CI does not check formatting. Match the code around your change.
+- `cargo clippy --all-targets` has to pass without warnings.
+- Use the standard library and existing dependencies where you can. A new production dependency needs a reason in the pull request.
+- Comments explain why the code does something. Leave out the ones that restate it.
 
 ## Terminal and rendering changes
 
-These are verifiable without opening a window — everything runs through the real parser, grid, and glyph atlas:
+You can check these without opening a window. The commands below use the same parser, grid and glyph atlas as the app:
 
 ```powershell
 cargo run -- --termview --scenario sgr                  # dump the grid + state as text
@@ -44,14 +44,14 @@ cargo run -- --termview --seq "\e[31mhi"                # feed an escape sequenc
 cargo run -- --termview --scenario wrap --png out.png   # render the scene to an image
 ```
 
-`cargo test golden` diffs a set of fixed scenarios against checked-in snapshots in `tests/golden/`. If a change *intentionally* alters rendering, re-bless and review the diff before committing:
+`cargo test golden` diffs a set of fixed scenarios against checked-in snapshots in `tests/golden/`. If your change is meant to alter rendering, regenerate the snapshots and review the diff before committing:
 
 ```powershell
 $env:BLESS=1; cargo test golden; $env:BLESS=$null
 git diff tests/golden    # read exactly what changed
 ```
 
-A new terminal feature should land with a golden scenario or a unit test that locks its behavior.
+A new terminal feature should land with a golden scenario or a unit test that covers it.
 
 ## Pull requests
 
@@ -61,4 +61,4 @@ A new terminal feature should land with a golden scenario or a unit test that lo
 
 ## License
 
-By contributing, you agree that your contributions are dual-licensed under [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE) — the same terms as the project.
+By contributing, you agree that your contributions are dual-licensed under [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE), the same terms as the project.

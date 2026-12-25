@@ -1,50 +1,103 @@
 # termie
 
-A fast, lightweight GPU terminal multiplexer for Windows and Linux — tabs, split panes, and many shells across many repos in one window.
+A GPU-rendered terminal for Windows and Linux with tabs, split panes and sessions that come back after a restart.
 
 ![termie](shot.png)
 
-- downloads: [GitHub Releases](https://github.com/zeo/termie/releases) (Windows x64 installer; Linux x86-64 archive)
-- plugins: registry at [`zeo/termie-plugins`](https://github.com/zeo/termie-plugins)
-- license: MIT OR Apache-2.0
+- Download: [GitHub Releases](https://github.com/zeo/termie/releases) (Windows x64 installer, Linux x86-64 archive)
+- Plugins: [`zeo/termie-plugins`](https://github.com/zeo/termie-plugins)
+- License: MIT OR Apache-2.0
 
-> Early but daily-usable. Windows and Linux (X11 and Wayland) run the same rendering, emulation, and plugin core.
+Termie is still at `0.x`. It runs on Windows, X11 and Wayland.
 
-## features
+## Features
 
-GPU-rendered (wgpu glyph-atlas), a ~9.3 MB binary, and a lean dependency tree. A pre-warmed shell pool keeps the default shell ready, so new tabs and splits feel instant and the window appears before any shell finishes spawning. To save idle memory, set `warm_pool=false` in `config` and restart. The first tab still starts normally; subsequent tabs and splits start a shell on demand, so they can take longer to open (especially PowerShell with a profile).
+### Tabs, panes and windows
 
-Tabs and recursive split panes: split vertically or horizontally, drag tabs to reorder them, dock live panes on any side of another pane, move panes between Termie windows, tear tabs or panes into their own window, and broadcast input to every pane in a tab. A pane can swap places with its neighbour, restart its shell in the same folder, or go read-only so stray keys and clicks never reach it. Splits and "new tab here" open in the focused pane's directory; pick a per-tab shell from the command palette: `pwsh` / `cmd` / `wsl` on Windows, `bash` / `zsh` / `fish` on Linux, plus any custom profile. When a background tab's command finishes, its tab rail draws in green or red and settles into a dot; a bell in a background tab dots that tab, and a bell while the window is unfocused asks for attention (a taskbar flash on Windows, the window-manager's urgency hint on Linux), so a finished agent or build finds you first. The status bar follows the focused pane: its directory, a live timer while a command runs, then the exit status and how long it took. Right-click the pinned launcher for a new window, a built-in shell, or any custom profile on either OS (`termie --shell bash` from a script does the same everywhere).
+Split any pane vertically or horizontally, as many times as you like. Drag tabs to reorder them, drag a pane onto any side of another to dock it there, or pull either one out into its own window. A pane can also swap places with its neighbour, restart its shell in the same folder, or go read-only so stray keys and clicks don't reach it. Input can be broadcast to every pane in a tab.
 
-Drag a tab out to make a window, or drop it into any other ordinary Termie window to combine them again. Starting Termie from a shortcut, shell, launcher, or `Ctrl+Shift+N` opens that window inside the running app, so live tabs and panes can move between them. Each move keeps the pane tree, shell processes, title, color, and status. Docking the final tab or pane closes the emptied source window.
+Splits and "new tab here" open in the focused pane's folder. The command palette can open a tab with a particular shell: `pwsh`, `cmd` or `wsl` on Windows, `bash`, `zsh` or `fish` on Linux, or any profile you define. Right-clicking the pinned launcher offers the same choices, and so does `termie --shell bash` from a script.
 
-To combine a complete window at once, drag the square Termie app badge at the far left of its title bar into another Termie tab strip. Every tab moves in order and the emptied window closes. Dragging the neighboring `termie` wordmark still moves the OS window.
+New windows open inside the running app, whether they come from a shortcut, a shell or `Ctrl+Shift+N`, so live tabs and panes can be dragged between them. The shell keeps running and the title, color and status go with it. To merge a whole window into another, drag the square Termie badge at the far left of its title bar into the other window's tab strip. Dragging the `termie` wordmark next to it moves the window as usual. A window closes when its last tab leaves.
 
-Real terminal emulation: a [vte](https://github.com/alacritty/vte)-based parser, alt screen, scroll regions, mouse reporting, bracketed paste, OSC 7 cwd (tab labels + window title), reflow on resize, the kitty keyboard protocol (so `Shift+Enter` inserts a newline in TUIs), OSC 8 hyperlinks, optional OSC 52 clipboard writes, OSC 4/10/11/12 color queries, OSC 9;4 taskbar progress, underline styles, strikethrough, blink, and DEC 2026 synchronized output for tear-free frames.
+Termie keeps one shell started in advance so new tabs and splits open quickly. Set `warm_pool=false` in `config` and restart to save that memory. Later tabs and splits then take longer to open, most noticeably PowerShell with a profile.
 
-Inline images via the kitty graphics protocol (raw RGB / RGBA / PNG, cursor flow like kitty's, z-index stacking, scoped deletes, unicode placeholders so images survive tmux and scrollback) and sixel — `img2sixel`, `chafa`, `lsix`, and anything else that probes DA1 finds both — plus full-color emoji, all packed into a dedicated RGBA atlas beside the glyph cache. On Windows, installs ship a current ConPTY host (`conpty.dll` + `OpenConsole.exe`, MIT, from microsoft/terminal) beside the exe, because the ConPTY built into Windows strips sixel before a terminal ever sees it; on Linux the kernel pty passes every byte through untouched, so nothing extra is needed. IME composition, a screen-reader path via AccessKit, and session restore: every window comes back with its tabs and splits, and after a clean exit each pane's last 5,000 lines come back too (`restore_contents=false` keeps only the layout). The layout also survives a crash.
+### Finished commands and bells
 
-Termie can be the **default terminal**: run "default terminal" from the palette once. On Windows 11, console apps launched from the run box, the start menu, or a double-clicked script open in a Termie window instead of the legacy console host. On KDE Plasma and Linux desktops that use `xdg-terminal-exec`, terminal launchers and `Terminal=true` desktop apps open in Termie. When Termie is selected, the same palette action turns it off and restores the previous choice. See [Uninstall on Windows](#uninstall-on-windows) before removing Termie. The Linux archive's `uninstall.sh` restores the previous choice for you.
+When a command finishes in a background tab, the tab is marked green or red. A bell in a background tab adds a dot. A bell while the window is unfocused flashes the taskbar on Windows or sets the urgency hint on Linux. The status bar shows the focused pane's folder, a timer while a command runs, then its exit status and how long it took.
 
-"New admin window" opens the focused directory with an elevated shell. Windows uses its UAC relaunch; Linux keeps the graphical process in the desktop session and elevates only the new PTY through Polkit, with `sudo` as the fallback.
+### Command palette
 
-A command palette (`Ctrl+P`) for fuzzy access to every action, each listed with its shortcut, plus a searchable numbered tab switcher (`tab search` in the palette) for crowded windows. Save the focused directory with `bookmark current location`, or use the same action in a tab's context menu. Saved locations become searchable `open bookmark` actions. Snippets from `snippet.<name>=<text>` config lines, plus the nearest `.termie-snippets` file (`name = text` per line) at or above the focused folder, show up as `snippet:` rows that type their text at the prompt without pressing Enter. Seven built-in themes, three house schemes plus Catppuccin Mocha, Gruvbox, Tokyo Night, and Nord, a bundled Maple Mono Nerd Font, adjustable font size / padding / cursor / opacity, and per-user `colors.conf` and `keybindings.conf`. The live font picker checks each installed face for real fixed-width ASCII and shows a specimen before it can be selected. Windows, Linux X11, and KDE Plasma Wayland have an optional Quake-style drop-down (`quake_key`).
+`Ctrl+P` searches every action and shows its shortcut. `tab search` lists the open tabs by number.
+
+`bookmark current location` saves the focused folder, which then appears as an `open bookmark` action. Snippets come from `snippet.<name>=<text>` lines in `config` and from the nearest `.termie-snippets` file (`name = text` per line) at or above the focused folder. Choosing one types its text at the prompt without pressing Enter.
 
 ![the command palette](palette.gif)
 
-With shell integration, every command becomes a block: `copy command output`, `select command output`, `copy command`, and `rerun command` in the palette act on the command in view, and `add mark` / `clear marks` set your own scrollbar marks. Find (`Ctrl+Shift+F`) switches to regular expressions on its `.*` button or `Alt+R`, and to matching case on `Aa` or `Alt+C`.
+### Commands, marks and search
 
-Accessibility comes first in the chrome. Screen readers see the tabs, title-bar buttons, menus, dialogs, the palette, find, and settings through AccessKit, and read the terminal as text with a caret and a polite announcement of new output. A lone `Alt` tap moves keyboard focus to the title bar with a visible ring: arrows or `Tab` move, `Enter` presses, `Esc` hands the keys back. Menus and the settings panel (`Ctrl+,`) work from the keyboard alone, including rebinding a shortcut by pressing the new chord. Chrome text follows the system text size, and `ui_scale` (0.75 to 2) scales it further without touching the terminal font. Windows high contrast redraws the chrome in system colors. Done and failed marks carry a check or a bang as well as a color, tab close and the new-tab chevron are 24 points wide, and reduced motion turns animations into fades and holds the cursor steady.
+With shell integration, the palette can act on the command in view: `copy command output`, `select command output`, `copy command` and `rerun command`. `add mark` and `clear marks` manage your own marks on the scrollbar.
 
-A plugin system: plugins run as separate processes over a small JSON protocol, render widgets in a side dock (text or drawn graphics), talk over an in-process bus, and run inside an OS sandbox by default: a Windows AppContainer or a Linux [bubblewrap](https://github.com/containers/bubblewrap) jail. An in-app marketplace browses and installs them.
+Find (`Ctrl+Shift+F`) can use regular expressions (`.*` or `Alt+R`) and match case (`Aa` or `Alt+C`).
 
-## install
+### Appearance
 
-**Windows.** Download `termie-<version>-setup.exe` from the [latest release](https://github.com/zeo/termie/releases/latest) and run it. It is the small installer shared by the rot apps: it downloads the termie package, checks it against the release's minisign key, and installs it. `termie-<version>-offline-setup.exe` carries the package inside for machines without a connection. A per-user install lands in `%LOCALAPPDATA%\Programs\termie` with no admin prompt, adds a Start-menu shortcut, registers `termie` with the Run box, puts "Open in Termie" on folder right-click menus, and shows up in Add/Remove Programs (see [Uninstall on Windows](#uninstall-on-windows)). It does not touch `PATH` or remove an old MSI install; uninstall that from Add/Remove Programs first. The installer and binaries carry an Authenticode signature from the project's own certificate rather than a public authority, so SmartScreen may still warn: **More info → Run anyway**.
+There are seven built-in themes: three of Termie's own, plus Catppuccin Mocha, Gruvbox, Tokyo Night and Nord. Maple Mono Nerd Font is bundled. The font picker checks that an installed font is really fixed-width and shows a sample before you select it. Font size, padding, cursor and opacity are adjustable, and `colors.conf` overrides individual colors.
 
-termie checks for a newer release once a day and shows a small `UPDATE` chip on the status bar when one exists. Clicking it (or running "update termie" from the palette) checks the release asset against its GitHub sha256 digest and the project's minisign signature (key `RWQRQ/2x8ye761U+afRxVwfgmAO6Z8kWzoLiBuZ6Lrlm1KLuokQ/PA/8`), installs the new version, and relaunches with your session restored; nothing downloads without that confirmation. Linux archive installs update in place. Package-manager and source builds keep their owner and open the release page. Turn the check off entirely with `update_check=false` in `config`.
+`quake_key` sets a hotkey for a drop-down window on Windows, X11 and KDE Plasma Wayland.
 
-**Linux.** Download `termie-<version>-linux-x86_64.tar.gz`, extract it, and run `./install.sh`. The default prefix is `~/.local`; pass an absolute prefix such as `/usr/local` to install elsewhere. `./uninstall.sh` uses the same prefix. The archive includes the desktop entry, icon, licenses, and bundled assets. Termie runs on X11 and Wayland; a working Vulkan or GL driver is all the GPU side needs.
+### Terminal support
+
+- alternate screen, scroll regions, mouse reporting, bracketed paste and reflow on resize
+- the kitty keyboard protocol, so `Shift+Enter` can insert a newline in programs that support it
+- OSC 7 working directory, OSC 8 hyperlinks, OSC 9;4 taskbar progress, OSC 4/10/11/12 color queries, and OSC 52 clipboard writes if you turn them on
+- underline styles, strikethrough, blink, and DEC 2026 synchronized output
+- images through sixel and the kitty graphics protocol (RGB, RGBA and PNG, z-index, scoped deletes, and unicode placeholders that work inside tmux)
+- color emoji and IME composition
+
+The ConPTY built into Windows strips sixel, so the Windows install ships a newer one from microsoft/terminal (`conpty.dll` and `OpenConsole.exe`, MIT).
+
+### Session restore
+
+Every window comes back with its tabs and splits, even after a crash. After a clean exit, each pane's last 5,000 lines come back too. `restore_contents=false` keeps only the layout.
+
+### Default terminal
+
+Run `default terminal` from the palette to make Termie the default. On Windows 11, console programs started from the Run box, the Start menu or a script then open in Termie. On KDE Plasma and desktops that use `xdg-terminal-exec`, terminal launchers and `Terminal=true` desktop entries do the same.
+
+The action is a toggle: running it again restores your previous choice. See [Uninstall on Windows](#uninstall-on-windows) before removing Termie. On Linux, the archive's `uninstall.sh` restores the previous choice for you.
+
+### Admin windows
+
+"New admin window" opens the focused folder in an elevated shell. Windows shows its usual UAC prompt. On Linux only the shell is elevated, through Polkit, or `sudo` if Polkit is unavailable.
+
+### Accessibility
+
+Screen readers can read the tabs, title-bar buttons, menus, dialogs, palette, find and settings through AccessKit. They see the terminal as text with a caret, and new output is announced politely.
+
+Tap `Alt` to move keyboard focus to the title bar, use the arrows or `Tab` to move, `Enter` to press and `Esc` to return. Menus and settings work entirely from the keyboard, including rebinding shortcuts.
+
+The interface follows the system text size, and `ui_scale` (0.75 to 2) scales it further without changing the terminal font. Windows high contrast is supported. Finished and failed marks have a symbol as well as a color. With reduced motion on, animations become fades and the cursor stops blinking.
+
+## Install
+
+### Windows
+
+Download `termie-<version>-setup.exe` from the [latest release](https://github.com/zeo/termie/releases/latest) and run it. It downloads the termie package, checks its minisign signature, and installs it to `%LOCALAPPDATA%\Programs\termie` without an admin prompt. For a machine with no connection, use `termie-<version>-offline-setup.exe`, which has the package inside.
+
+The installer adds a Start menu shortcut, "Open in Termie" on folder right-click menus, and an entry in Add/Remove Programs. You can also start `termie` from the Run box. It does not change `PATH`, and it does not remove an old MSI install, so uninstall that first.
+
+The files are signed with the project's own certificate, which Windows does not recognise, so SmartScreen may warn. Choose **More info**, then **Run anyway**.
+
+### Linux
+
+Download `termie-<version>-linux-x86_64.tar.gz`, extract it and run `./install.sh`. It installs to `~/.local`. Pass an absolute prefix such as `/usr/local` to install elsewhere, and give `./uninstall.sh` the same prefix later. Termie needs a working Vulkan or GL driver.
+
+### Updates
+
+Termie checks for a new release once a day and shows an `UPDATE` chip in the status bar when there is one. Nothing downloads until you click it or run `update termie` from the palette. It then checks the download against GitHub's sha256 digest and the project's minisign key (`RWQRQ/2x8ye761U+afRxVwfgmAO6Z8kWzoLiBuZ6Lrlm1KLuokQ/PA/8`), installs it, and restarts with your session restored.
+
+Linux archive installs update in place. For package-manager and source builds, Termie opens the release page instead. `update_check=false` in `config` turns the check off.
 
 ### Uninstall on Windows
 
@@ -52,7 +105,7 @@ If Termie is still your default terminal, open its command palette (`Ctrl+P` by 
 
 If you already picked a different default terminal, skip the palette command. It's a toggle, so running it would select Termie again. If Termie no longer opens, [choose a different default terminal in Windows](https://support.microsoft.com/en-us/windows/apps/command-prompt-and-windows-powershell) before uninstalling.
 
-## keybindings
+## Keybindings
 
 | key | action |
 |---|---|
@@ -79,45 +132,101 @@ If you already picked a different default terminal, skip the palette command. It
 | `F11` | fullscreen |
 | `Ctrl`+wheel | font zoom |
 
-Every binding is rebindable (or unbindable) in `keybindings.conf` or from the settings panel, where you pick a shortcut and press the new chord; the full list is in the command palette.
+Every shortcut can be changed or removed in `keybindings.conf` or in the settings panel. The command palette has the full list.
 
-## shells
+## Shells
 
-Windows auto-detects `pwsh` → `powershell` → `cmd`, with WSL selectable. Every installed WSL distro and every literal `Host` alias in `~/.ssh/config` also shows up as its own profile (`wsl: Ubuntu`, `ssh: prod`). Linux auto-detects `bash` → `zsh` → `fish` → `pwsh`. PowerShell launches `-NoLogo -NoProfile` unless profile loading is enabled. Bash, zsh, fish, PowerShell, and CMD emit prompt, command-start, command-finished, exit-status, and current-directory marks where the shell exposes them. These marks drive prompt navigation, status badges, scrollbar marks, tab labels, and "new tab here".
+On Windows, Termie uses the first of `pwsh`, `powershell` and `cmd` that it finds. Each installed WSL distro and each plain `Host` alias in `~/.ssh/config` gets its own profile, such as `wsl: Ubuntu` or `ssh: prod`. On Linux the order is `bash`, `zsh`, `fish`, `pwsh`. PowerShell starts with `-NoLogo -NoProfile` unless you turn profile loading on.
 
-Any other shell works as a custom profile — add `profile.<name>=<command line>` to `config` (quote paths with spaces):
+Bash, zsh, fish, PowerShell and CMD report prompts, command start and finish, exit status and the current folder, as far as each shell allows. Prompt navigation, status badges, scrollbar marks, tab labels and "new tab here" depend on those reports.
+
+For any other shell, add `profile.<name>=<command line>` to `config`, with quotes around paths that contain spaces:
 
     profile.git-bash="C:\Program Files\Git\bin\bash.exe" -i -l
     profile.nu=nu.exe
 
-Each profile shows up on the palette as `new tab: <name>`, can be bound in `keybindings.conf` by that same label, restores with the session, and duplicates like the built-in shells. A profile name also works as the `shell` default.
+A profile appears in the palette as `new tab: <name>`. It can be bound to a key by that label or used as the `shell` default, and it is restored with the session.
 
-A shell or profile can carry its own theme — `theme.<name>=<theme>` paints that shell's panes with a different palette while the window chrome keeps the global theme, so a WSL split reads apart from your PowerShell pane at a glance:
+`theme.<name>=<theme>` gives a shell or profile its own colors. The window itself keeps the global theme:
 
     theme.wsl=gruvbox
     theme.git-bash=nord
 
-## configuration
+## Configuration
 
-Configuration lives in `%APPDATA%\termie\` on Windows. Linux follows the XDG base-directory split: configuration in `$XDG_CONFIG_HOME/termie` (usually `~/.config/termie`), plugins in `$XDG_DATA_HOME/termie`, session state and logs in `$XDG_STATE_HOME/termie`, and generated shell hooks plus the update stamp in `$XDG_CACHE_HOME/termie`. Existing Linux files migrate from the old config directory on first use.
+On Windows everything is in `%APPDATA%\termie\`. Linux uses the XDG folders:
 
-- `config`: general settings the in-app panel also writes (`shell`, `theme`, `scrollback`, ...). Plugins are sandboxed by default; `plugin_sandbox=off` disables confinement. Other opt-ins include `quake_key=ctrl+grave` on Windows or Linux, `osc52=true` for terminal-controlled clipboard writes, `latency_hud=true`, `acrylic=true` for Windows Mica or Linux compositor blur, `right_click=paste`, `term_program=ghostty`, `font_weight=semibold`, `min_contrast=3`, `background_image=<path.png>` with `background_image_opacity=0.3`, `ligatures=false`, `font_features=zero, ss01, -calt` for the terminal font's OpenType features (a 4-letter tag turns one on, `-tag` off, `tag=2` picks a variant), and `bell=off` to drop the bell's border flash, tab dot and taskbar flash.
-- `colors.conf` — override theme colors, one `key=color` per line (`fg`, `bg`, `cursor`, `sel`, `ansi0`..`ansi255`; `#rrggbb`, `#rgb`, or `r,g,b`). To bring a scheme from another terminal, copy a Windows Terminal scheme object, a Ghostty theme, or the path to an `.itermcolors` (or either other) file, then run `import color scheme from clipboard` in the palette; it rewrites only the color keys the scheme sets and applies at once.
-- `keybindings.conf` — rebind keys, one `combo=action` per line, e.g. `ctrl+alt+t=new tab here`.
+| what | folder |
+|---|---|
+| configuration | `$XDG_CONFIG_HOME/termie` (usually `~/.config/termie`) |
+| plugins | `$XDG_DATA_HOME/termie` |
+| session state and logs | `$XDG_STATE_HOME/termie` |
+| shell hooks and the update stamp | `$XDG_CACHE_HOME/termie` |
 
-Mistyped lines are reported to `termie.log` in the state directory.
+Files in the old Linux config folder are moved on first use.
 
-The command line takes Windows Terminal's syntax too: `termie new-tab -d ~/src --title api ; split-pane -H -s 0.3 -p bash htop ; focus-tab -t 0` opens a window with that layout (`nt`/`sp`/`ft` for short; `-V` splits beside and is the default, `-H` below, `-D` repeats the pane being split, and anything after the flags is the command to run). `--tabColor #rrggbb` picks the nearest tab tint. Before the verbs, `-M` opens maximized, `-F` fullscreen, `--pos x,y` at a position, and `-w 0` adds the tabs to the window you used last instead of a new one. Scripted windows never overwrite your saved session.
+There are three files. Lines Termie can't parse are reported in `termie.log`, in the state folder.
 
-With `remote_control=true` in `config`, scripts can drive the running termie: `termie @ list` prints one line per pane (pane id, window, tab, `*` for a focused pane, title, cwd, tab-separated), `termie @ send-text --pane 3 make test\r` types into a pane (the focused one without `--pane`; `\r`, `\t`, `\e` and `\\` are escapes), `termie @ new-tab -d ~/src --title api` takes the `new-tab` flags above, and `termie @ focus --pane 3` brings a pane forward. It is off by default because any program running as you could then type into your panes. Sandboxed plugins can't reach it, and an elevated termie doesn't listen. On Windows, cmd and PowerShell return to the prompt before termie prints, so pipe it (`termie @ list | more`) to read the output in order.
+`config` holds the general settings, which the settings panel also writes: `shell`, `theme`, `scrollback` and so on. Some others:
 
-For automation and demos, `--drive script.txt` plays timed input through the normal handlers: `500 key ctrl+shift+m`, `100 type hello`, `50 pointer 320 140`, and `0 mouse down` / `100 mouse up`. Pointer coordinates are client pixels and may sit outside the window to exercise tab or pane tear-out. `pointer-window 1 300 120` aims at client coordinates in another Termie window without hard-coding its desktop position. `assert windows 2`, `assert tabs 3`, and `assert panes 4` check process-wide live counts. `assert window-tabs 1 2` and `assert window-panes 0 3` inspect one window, with the main window at index 0. `assert settings 1` checks that the settings panel is open, and `assert cursor-row 0` checks the focused pane's cursor row. `remote list` runs a `termie @` command in place, even with remote control off. A failed assertion makes the process return an error after `exit`. Windows creates this window without activation. Linux compositors control activation, so a drive window can receive focus there.
+| setting | effect |
+|---|---|
+| `plugin_sandbox=off` | run plugins without the sandbox |
+| `quake_key=ctrl+grave` | hotkey for the drop-down window |
+| `osc52=true` | let programs write to the clipboard |
+| `acrylic=true` | Mica on Windows, compositor blur on Linux |
+| `right_click=paste` | paste on right-click |
+| `term_program=ghostty` | terminal name reported to programs |
+| `font_weight=semibold` | terminal font weight |
+| `font_features=zero, ss01, -calt` | OpenType features: a 4-letter tag turns one on, `-tag` turns it off, `tag=2` picks a variant |
+| `ligatures=false` | no ligatures |
+| `min_contrast=3` | minimum text contrast |
+| `background_image=<path.png>` | background image, with `background_image_opacity=0.3` |
+| `bell=off` | no border flash, tab dot or taskbar flash on a bell |
+| `latency_hud=true` | show the latency overlay |
 
-## build from source
+`colors.conf` overrides theme colors, one `key=color` per line. Keys are `fg`, `bg`, `cursor`, `sel` and `ansi0` to `ansi255`; colors are `#rrggbb`, `#rgb` or `r,g,b`. To bring in a scheme from another terminal, copy a Windows Terminal scheme, a Ghostty theme, or the path to one of those files or an `.itermcolors` file, then run `import color scheme from clipboard` from the palette. It changes only the colors that the scheme sets.
 
-Requires the [Rust toolchain](https://rustup.rs/) (stable).
+`keybindings.conf` rebinds keys, one `combo=action` per line, for example `ctrl+alt+t=new tab here`.
 
-**Windows:**
+## Command line
+
+Termie accepts Windows Terminal's syntax:
+
+    termie new-tab -d ~/src --title api ; split-pane -H -s 0.3 -p bash htop ; focus-tab -t 0
+
+The short forms are `nt`, `sp` and `ft`. `-V` splits beside (the default), `-H` splits below, and `-D` repeats the pane being split. `--tabColor #rrggbb` picks the nearest tab tint. Anything after the flags is the command to run.
+
+Window options go before the first verb: `-M` for maximized, `-F` for fullscreen, `--pos x,y` for a position, and `-w 0` to add the tabs to the window you used last. Windows opened this way don't overwrite your saved session.
+
+### Remote control
+
+With `remote_control=true` in `config`, scripts can drive the running Termie:
+
+- `termie @ list` prints one tab-separated line per pane: pane id, window, tab, `*` if focused, title, folder
+- `termie @ send-text --pane 3 make test\r` types into a pane, or into the focused one without `--pane`. `\r`, `\t`, `\e` and `\\` are escapes.
+- `termie @ new-tab -d ~/src --title api` takes the same flags as `new-tab` above
+- `termie @ focus --pane 3` brings a pane forward
+
+It is off by default because any program running as you could then type into your panes. Sandboxed plugins can't reach it, and an elevated Termie doesn't listen. On Windows, cmd and PowerShell return to the prompt before Termie prints, so pipe the output (`termie @ list | more`) to read it in order.
+
+### Drive scripts
+
+`--drive script.txt` plays timed input through the normal input handlers, for tests and demos. The number at the start of each line is a delay in milliseconds.
+
+- Input: `500 key ctrl+shift+m`, `100 type hello`, `50 pointer 320 140`, `0 mouse down`, `100 mouse up`. Pointer positions are client pixels and may be outside the window, to test tearing tabs out. `pointer-window 1 300 120` aims at another Termie window.
+- Checks across all windows: `assert windows 2`, `assert tabs 3`, `assert panes 4`
+- Checks on one window, where 0 is the main one: `assert window-tabs 1 2`, `assert window-panes 0 3`
+- Other checks: `assert settings 1` (the settings panel is open), `assert cursor-row 0` (the focused pane's cursor row)
+- `remote list` runs a `termie @` command, even with remote control off
+
+If a check fails, Termie returns an error after `exit`. On Windows the window opens without taking focus. On Linux the compositor decides.
+
+## Build from source
+
+You need the stable [Rust toolchain](https://rustup.rs/).
+
+On Windows:
 
 ```powershell
 git clone https://github.com/zeo/termie
@@ -125,9 +234,9 @@ cd termie
 powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
-This builds in release, installs to `%LOCALAPPDATA%\Programs\termie`, bundles the fonts, adds the directory to your user `PATH`, and registers an "Open in termie" context-menu entry. Restart your shell, then run `termie`. Remove it with `uninstall.ps1`. To run without installing, use `cargo run --release`.
+This makes a release build, installs it with its fonts to `%LOCALAPPDATA%\Programs\termie`, adds that folder to your user `PATH`, and adds "Open in termie" to folder menus. Restart your shell and run `termie`. `uninstall.ps1` removes it. To run without installing, use `cargo run --release`.
 
-**Linux** needs the windowing and input development headers before building. On Debian/Ubuntu:
+Linux needs the windowing and input headers first:
 
 ```sh
 sudo apt install pkg-config libwayland-dev libxkbcommon-dev libx11-dev \
@@ -141,9 +250,11 @@ cd termie
 cargo build --release      # target/release/termie
 ```
 
-At runtime the binary needs those same libraries, `unzip` and `bubblewrap` for marketplace plugins, and a Vulkan or GL driver. `mesa-vulkan-drivers` covers the software fallback. Optional: `systemd-run` isolates each pane for independent out-of-memory handling, and `xdg-open` opens links. `theme=auto` reads and monitors the desktop color scheme through `xdg-desktop-portal` using `gdbus`. Copy `assets/fonts/` next to a source-built binary (or run from the repo); the release archive already carries them.
+At runtime Termie needs those same libraries and a Vulkan or GL driver (`mesa-vulkan-drivers` provides a software fallback). Installing plugins from the marketplace also needs `unzip` and `bubblewrap`. Three tools are optional: `systemd-run` keeps an out-of-memory kill to a single pane, `xdg-open` opens links, and `gdbus` lets `theme=auto` follow the desktop's light or dark setting through `xdg-desktop-portal`.
 
-Every platform:
+A binary built from source needs `assets/fonts/` next to it, unless you run it from the repo. The release archive already includes the fonts.
+
+On either system:
 
 ```sh
 cargo build            # debug
@@ -152,14 +263,16 @@ cargo clippy --all-targets
 cargo build --release  # optimized
 ```
 
-## plugins
+## Plugins
 
-Plugins are separate processes termie talks to over newline-delimited JSON, so a plugin can be written in any language and be as heavy as it likes while the core stays lean. They render widgets in a side dock, talk to each other over an in-process bus, and run in an OS sandbox by default. Windows uses an AppContainer. Linux uses a bubblewrap jail that shows the plugin only its own install directory and grants network only with the `network` permission. The in-app marketplace pins downloads to one catalog commit per Termie release. The registry, plugin source, and catalog live at [`zeo/termie-plugins`](https://github.com/zeo/termie-plugins).
+A plugin is a separate process that exchanges newline-delimited JSON with Termie, so it can be written in any language. It draws text or graphics in a side dock and can send messages to other plugins.
 
-## license
+Plugins run in a sandbox by default: an AppContainer on Windows, or a [bubblewrap](https://github.com/containers/bubblewrap) jail on Linux that shows the plugin only its own folder and allows network access only with the `network` permission.
 
-Dual-licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. Bundled fonts and other third-party material keep their own licenses — see [THIRDPARTY.md](THIRDPARTY.md).
+The marketplace inside the app lists and installs plugins. Each Termie release is pinned to one commit of the catalog in [`zeo/termie-plugins`](https://github.com/zeo/termie-plugins).
 
-## built with
+## License
 
-[wgpu](https://github.com/gfx-rs/wgpu) · [winit](https://github.com/rust-windowing/winit) · [vte](https://github.com/alacritty/vte) · [portable-pty](https://github.com/wezterm/wezterm/tree/main/pty) · [cosmic-text](https://github.com/pop-os/cosmic-text)
+Licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. Bundled fonts and other third-party material keep their own licenses, listed in [THIRDPARTY.md](THIRDPARTY.md).
+
+Built with [wgpu](https://github.com/gfx-rs/wgpu), [winit](https://github.com/rust-windowing/winit), [vte](https://github.com/alacritty/vte), [portable-pty](https://github.com/wezterm/wezterm/tree/main/pty) and [cosmic-text](https://github.com/pop-os/cosmic-text).

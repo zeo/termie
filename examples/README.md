@@ -1,25 +1,22 @@
 # termie examples
 
-This directory contains minimal reference examples for writing termie plugins
-and configuring window effects.
+## hello-plugin
 
-- `hello-plugin/` — the smallest possible plugin: announces `ready`, declares
-  a text widget, then updates it every second with a counter and the current
-  focus/tab. Shows the Newline-Delimited JSON (NDJSON) wire protocol without any
-  external dependency. Any language that can read stdin / write stdout can do
-  the same; the reference here is Python for readability.
+`hello-plugin/` is a minimal plugin. It announces `ready`, declares a text widget, and updates it every second with a counter and the current focus and tab. It is written in Python with no dependencies, but any language that can read stdin and write stdout will do. The protocol is newline-delimited JSON, defined in `src/plugin/proto.rs`.
 
-  To try it, copy the folder into the plugins directory (`%APPDATA%\termie\plugins\`
-  on Windows, `~/.local/share/termie/plugins/` on Linux) without renaming it:
-  the manifest `id` must match the folder name. Restart termie and its
-  widget shows up in the side dock. A relative `cmd` resolves inside the plugin folder,
-  so the manifest names the interpreter by absolute path. `/usr/bin/python3`
-  works as shipped on Linux. On Windows, set `cmd` to your `python.exe`; the
-  sandbox can only run one installed for all users under `C:\Program Files`,
-  so either install Python that way or set `plugin_sandbox=off` while you
-  develop. JSON needs the backslashes doubled:
-  `"cmd": "C:\\Program Files\\Python313\\python.exe"`.
-- `acrylic.md` — notes on the `acrylic=true` config key (Win11 Mica backdrop).
+To try it, copy the folder into termie's plugins folder and restart termie. The widget appears in the side dock.
 
-See also `%APPDATA%\termie\config` keys documented in README.md's Configuration
-section, and the plugin protocol docs in `src/plugin/proto.rs`.
+- Windows: `%APPDATA%\termie\plugins\`
+- Linux: `~/.local/share/termie/plugins/`
+
+Keep the folder name, because it has to match the `id` in the manifest.
+
+The manifest names the Python interpreter by absolute path, since a relative `cmd` is looked up inside the plugin folder. `/usr/bin/python3` works as shipped on Linux. On Windows, set `cmd` to your `python.exe`, with doubled backslashes:
+
+    "cmd": "C:\\Program Files\\Python313\\python.exe"
+
+The Windows sandbox can only run a Python installed for all users under `C:\Program Files`. If yours is elsewhere, set `plugin_sandbox=off` while you develop.
+
+## acrylic.md
+
+[Notes on the `acrylic=true` setting](acrylic.md), which turns on the Mica backdrop in Windows 11.

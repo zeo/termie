@@ -22,5 +22,5 @@ running when it happened).
 - GPU / driver, if it looks like a rendering issue:
 
 **Logs / screenshots**
-Anything else that helps — a screenshot, or a `--termview` dump if you built in
+Anything else that helps, such as a screenshot or a `--termview` dump if you built in
 debug.
