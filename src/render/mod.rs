@@ -1352,6 +1352,42 @@ fn device_descriptor(label: &'static str) -> wgpu::DeviceDescriptor<'static> {
     }
 }
 
+/// open `backends` one at a time and keep the adapter wgpu would pick from all
+/// of them. opened together, every driver stays loaded as long as the surface
+fn best_backend<T>(
+    backends: wgpu::Backends,
+    open: impl Fn(wgpu::Backends) -> Result<T>,
+    kind: impl Fn(&T) -> wgpu::DeviceType,
+) -> Result<T> {
+    use wgpu::Backends as B;
+    // both orders are wgpu's own, for a low power request
+    let rank = |found: &T| match kind(found) {
+        wgpu::DeviceType::IntegratedGpu => 0,
+        wgpu::DeviceType::DiscreteGpu => 1,
+        wgpu::DeviceType::Other => 2,
+        wgpu::DeviceType::VirtualGpu => 3,
+        wgpu::DeviceType::Cpu => 4,
+    };
+    let mut best: Option<(u8, T)> = None;
+    let mut errors = Vec::new();
+    let usable = backends & wgpu::Instance::enabled_backend_features();
+    for backend in [B::VULKAN, B::METAL, B::DX12, B::GL].into_iter().filter(|&b| usable.contains(b)) {
+        match open(backend) {
+            Ok(found) => {
+                let rank = rank(&found);
+                if best.as_ref().is_none_or(|(kept, _)| rank < *kept) {
+                    best = Some((rank, found));
+                }
+            }
+            Err(e) => errors.push(format!("{e:#}")),
+        }
+        if matches!(best, Some((0, _))) {
+            break;
+        }
+    }
+    best.map(|(_, found)| found).ok_or_else(|| anyhow!(errors.join("; ")))
+}
+
 /// copying a kept frame into the window needs the copy usage, which the gl
 /// backend's surfaces don't have
 fn surface_usage(caps: &wgpu::SurfaceCapabilities) -> wgpu::TextureUsages {
@@ -1643,11 +1679,11 @@ impl Renderer {
 
         // build instance+surface+adapter for a backend set; DX12 is the Windows
         // default (Vulkan is slow under injected overlay layers — OBS/Overwolf)
-        let try_init = |backends: wgpu::Backends, force_fallback: bool| -> Result<(wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter)> {
+        let open = |backend: wgpu::Backends, force_fallback: bool| -> Result<(wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter)> {
             let mut desc = without_indirect_validation(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
                 Box::new(display_handle.clone()),
             ));
-            desc.backends = backends;
+            desc.backends = backend;
             #[cfg(target_os = "linux")]
             if _satellite && std::env::var_os("WGPU_VALIDATION").is_none() {
                 // vvl and nvidia can crash while a second instance destroys its swapchain
@@ -1665,6 +1701,9 @@ impl Renderer {
             }))
             .map_err(|e| anyhow!("no suitable GPU adapter: {e}"))?;
             Ok((instance, surface, adapter))
+        };
+        let try_init = |backends, force_fallback| {
+            best_backend(backends, |backend| open(backend, force_fallback), |(_, _, adapter)| adapter.get_info().device_type)
         };
 
         // try the chosen backend; if it has no adapter, fall back to all backends
@@ -1767,7 +1806,7 @@ impl Renderer {
         } else {
             wgpu::Backends::all()
         };
-        let try_init = |force_fallback: bool| -> Result<(wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter)> {
+        let open = |backend: wgpu::Backends, force_fallback: bool| -> Result<(wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter)> {
             let display_handle = self
                 .display_handle
                 .as_ref()
@@ -1775,7 +1814,7 @@ impl Renderer {
             let mut desc = without_indirect_validation(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
                 Box::new(display_handle.clone()),
             ));
-            desc.backends = backends;
+            desc.backends = backend;
             let instance = wgpu::Instance::new(desc);
             let surface = instance.create_surface(window.clone())?;
             let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -1786,6 +1825,9 @@ impl Renderer {
             }))
             .map_err(|e| anyhow!("no GPU adapter on recreate: {e}"))?;
             Ok((instance, surface, adapter))
+        };
+        let try_init = |force_fallback| {
+            best_backend(backends, |backend| open(backend, force_fallback), |(_, _, adapter)| adapter.get_info().device_type)
         };
         let (_instance, surface, adapter) = match try_init(false) {
             Ok(t) => t,
@@ -7962,6 +8004,32 @@ mod tests {
         assert!(!atlas.color_pending.is_empty());
         Renderer::push_placeholder_tile(&mut atlas, &mut out, &term, id, 1, 0, 0.0, 0.0, 10.0, 20.0);
         assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn backends_open_one_at_a_time_until_the_best_adapter() {
+        use wgpu::{Backends as B, DeviceType as D};
+        let pick = |vulkan: Option<D>, gl: Option<D>| {
+            let opened = std::cell::RefCell::new(Vec::new());
+            let found = super::best_backend(
+                B::VULKAN | B::GL,
+                |backend| {
+                    opened.borrow_mut().push(backend);
+                    let kind = if backend == B::VULKAN { vulkan } else { gl };
+                    kind.map(|kind| (backend, kind)).ok_or_else(|| anyhow::anyhow!("no {backend:?}"))
+                },
+                |&(_, kind)| kind,
+            );
+            (found.map(|(backend, _)| backend).map_err(|e| e.to_string()), opened.into_inner())
+        };
+        let both = vec![B::VULKAN, B::GL];
+        assert_eq!(pick(Some(D::IntegratedGpu), Some(D::IntegratedGpu)), (Ok(B::VULKAN), vec![B::VULKAN]));
+        assert_eq!(pick(Some(D::DiscreteGpu), Some(D::Other)), (Ok(B::VULKAN), both.clone()));
+        assert_eq!(pick(Some(D::DiscreteGpu), Some(D::IntegratedGpu)), (Ok(B::GL), both.clone()));
+        assert_eq!(pick(Some(D::Cpu), Some(D::Other)), (Ok(B::GL), both.clone()));
+        assert_eq!(pick(Some(D::Cpu), Some(D::Cpu)), (Ok(B::VULKAN), both.clone()));
+        assert_eq!(pick(None, Some(D::Cpu)), (Ok(B::GL), both.clone()));
+        assert_eq!(pick(None, None), (Err("no Backends(VULKAN); no Backends(GL)".into()), both));
     }
 
     #[test]
