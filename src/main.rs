@@ -14491,11 +14491,9 @@ impl ApplicationHandler<UserEvent> for App {
         } else {
             // the soft cursor blink only wakes for its fades; a running
             // command's dot and timer wake slowly; otherwise sleep
+            let blinks = self.pw.focused && self.blinking_cursor_on_screen();
+            let blink = self.pw.renderer.as_mut().and_then(|r| r.cursor_wake(blinks)).map(|ms| ms.max(33));
             let r = self.pw.renderer.as_ref();
-            let blink = r
-                .filter(|_| self.pw.focused && self.blinking_cursor_on_screen())
-                .and_then(|r| r.cursor_wake_ms())
-                .map(|ms| ms.max(33));
             let ms = blink.into_iter().chain(r.and_then(|r| r.ambient_wake_ms())).min();
             let (redraw, wait) = idle_frame_wait(&mut self.idle_frame_at, Instant::now(), ms, || {
                 self.pw.window.as_ref().and_then(|w| w.is_minimized()).unwrap_or(false)

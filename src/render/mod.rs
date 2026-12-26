@@ -1111,7 +1111,8 @@ pub struct Renderer {
     /// reallocated, each build) to avoid per-frame heap churn on the hot path
     scratch: Vec<Instance>,
     /// what the last frame drew, kept only while a running command's dot
-    /// breathes so the next frame can redraw just what moved
+    /// breathes or the cursor blinks so the next frame can redraw just what
+    /// moved
     shown: Vec<Instance>,
     /// that frame's pixels, and how many whole frames in a row it ends. the
     /// first is drawn here as well, ready for the next small change; from the
@@ -1152,6 +1153,8 @@ pub struct Renderer {
     /// the cursor blink's clock, restarted by typing and focus so the cursor
     /// shows lit then and settles once the blink timeout runs out
     blink_since: Instant,
+    /// the focused pane's cursor is on screen and allowed to blink
+    cursor_blinks: bool,
     /// independent clock for the power-on reveal, restarted the moment the
     /// window is shown so the whole animation plays in view (the gpu-init wait
     /// would otherwise eat most of it before the first visible frame)
@@ -2007,6 +2010,7 @@ impl Renderer {
             opacity: 0.85,
             start: Instant::now(),
             blink_since: Instant::now(),
+            cursor_blinks: false,
             reveal_start: Instant::now(),
             hovered: None,
             hover_since: None,
@@ -2913,7 +2917,7 @@ impl Renderer {
 
     /// the soft cursor blink only needs frames while it fades; between fades
     /// it can sleep until the next one starts. None when the cursor holds steady
-    pub fn cursor_wake_ms(&self) -> Option<u64> {
+    fn cursor_wake_ms(&self) -> Option<u64> {
         let period = motion::blink_period()?;
         let t = self.blink_elapsed()?;
         let p = (t % period) / period;
@@ -2923,6 +2927,20 @@ impl Renderer {
         let next = [0.50, 0.88, 1.50].into_iter().find(|&edge| edge > p).unwrap_or(1.50);
         let wait = motion::blink_stop(period).map_or((next - p) * period, |stop| ((next - p) * period).min(stop - t));
         Some(((wait * 1000.0) as u64).max(1))
+    }
+
+    /// the wake a cursor that `blinks` on screen still owes, if any. no frame
+    /// follows the last fade, so the kept one is dropped here
+    pub fn cursor_wake(&mut self, blinks: bool) -> Option<u64> {
+        self.cursor_blinks = blinks;
+        let wake = self.cursor_wake_ms().filter(|_| blinks);
+        if wake.is_none() && !self.patches_frames() {
+            self.shown = Vec::new();
+            if self.kept_frame.take().is_some() {
+                let _ = self.device.poll(wgpu::PollType::Poll);
+            }
+        }
+        wake
     }
 
     /// seconds into the running blink, or None once it has settled on
@@ -7262,10 +7280,11 @@ impl Renderer {
     }
 
     /// a running command's dot repaints the window 20 times a second, often
-    /// with nothing else moving. any other time the kept frame isn't worth its
-    /// memory
+    /// with nothing else moving, and so do typing and the cursor's fades at a
+    /// prompt. any other time the kept frame isn't worth its memory
     fn patches_frames(&self) -> bool {
-        self.ambient_wake_ms() == Some(BREATH_MS) && self.config.usage.contains(wgpu::TextureUsages::COPY_DST)
+        let moving = self.ambient_wake_ms() == Some(BREATH_MS) || (self.cursor_blinks && self.cursor_wake_ms().is_some());
+        moving && self.config.usage.contains(wgpu::TextureUsages::COPY_DST)
     }
 
     /// draw the uploaded instances, over the pixels already there and only
@@ -8598,14 +8617,12 @@ mod gpu_tests {
         assert!(individual == merged);
     }
 
-    /// feed `steps` to a running command's pane, compare each frame with a whole
+    /// feed `steps` to a busy or blinking pane, compare each frame with a whole
     /// redraw of it, and return the largest difference of a color channel and
     /// how the kept frame was left after each step
     fn draw_steps(r: &mut super::Renderer, steps: &[&str]) -> (u8, Vec<Option<u8>>) {
         r.settle_reveal();
-        r.set_cursor_blink(false);
         r.set_tabs(vec!["build".into(), "logs".into()], 0);
-        r.set_tab_status(vec![1, 1]);
         let rect = r.content_rect();
         let (_, _, cols, rows) = r.pane_metrics(rect);
         let mut term = super::Terminal::new(rows, cols);
@@ -8613,9 +8630,10 @@ mod gpu_tests {
         parser.advance(&mut term, b"cargo build\r\n\x1b[44m compiling \x1b[0m => 10%");
         let mut off = 0;
         let mut left = Vec::new();
-        for step in steps {
+        for (i, step) in (1..).zip(steps) {
             parser.advance(&mut term, step.as_bytes());
             r.start = r.start.checked_sub(std::time::Duration::from_millis(230)).unwrap();
+            r.blink_since = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(190) * i).unwrap();
             let panes = [super::PaneView {
                 term: &term, rect, focused: true, sel: None, flash: 0.0, link: None,
                 theme: None, status: 1, preedit: None,
@@ -8636,6 +8654,8 @@ mod gpu_tests {
         let Some((mut r, _guard)) = super::headless_for_tests(960, 320, 1.25) else {
             return;
         };
+        r.set_cursor_blink(false);
+        r.set_tab_status(vec![1, 1]);
         let steps = ["", "", "\x1b[4D2", "\x1b[5;60H", "\x1b[7;9H", "\u{e9}", " still going", "", ""];
         let (off, left) = draw_steps(&mut r, &steps);
         assert_eq!(off, 0);
@@ -8646,10 +8666,26 @@ mod gpu_tests {
     }
 
     #[test]
+    fn a_blinking_cursor_patches_frames_until_it_settles() {
+        let Some((mut r, _guard)) = super::headless_for_tests(960, 320, 1.25) else {
+            return;
+        };
+        assert!(r.cursor_wake(true).is_some());
+        let (off, left) = draw_steps(&mut r, &["", "g", "i", "t", " ", "status", "\x08\x1b[K", "\r\n$ ", "", ""]);
+        assert_eq!(off, 0);
+        assert!(left[1..].iter().all(|kept| *kept == Some(0)), "{left:?}");
+        r.blink_since = r.blink_since.checked_sub(std::time::Duration::from_secs(60)).unwrap();
+        assert!(r.cursor_wake(true).is_none());
+        assert!(r.kept_frame.is_none() && r.shown.is_empty());
+    }
+
+    #[test]
     fn inserted_and_removed_text_is_patched() {
         let Some((mut r, _guard)) = super::headless_for_tests(960, 320, 1.25) else {
             return;
         };
+        r.set_cursor_blink(false);
+        r.set_tab_status(vec![1, 1]);
         let words = "the quick brown fox jumps over the lazy dog and runs off";
         let full: String = (0..12).map(|i| format!("\x1b[{};1H{}", i + 1, &words[i..i + 44])).collect();
         let steps = [
