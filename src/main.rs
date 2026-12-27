@@ -65,9 +65,10 @@ const MAX_RESTORED_LINES: usize = 5_000;
 const MAX_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 const MAX_LOCAL_PLUGIN_MANIFEST_BYTES: usize = 64 * 1024;
 const MAX_LOCAL_PLUGINS: usize = 128;
-/// shell output read ahead of the ui thread. bytes, not reads: a linux pty
-/// hands out at most 4 KiB a read, and 64 of those run dry within one frame
-const MAX_PENDING_PTY_OUTPUT_BYTES: usize = 1024 * 1024;
+/// shell output read ahead of the ui thread, more than a shell can write while
+/// a present waits for a 60 Hz display. bytes, not reads: a linux pty hands
+/// out at most 4 KiB a read, and 64 of those run dry within one frame
+const MAX_PENDING_PTY_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 /// what the smallest read is charged, bounding the events those bytes make
 const MIN_PTY_OUTPUT_CHARGE: usize = 1024;
 const MAX_PENDING_PLUGIN_EVENTS: usize = 16;

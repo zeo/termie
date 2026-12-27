@@ -102,6 +102,9 @@ const KBD_SUPPORTED: u8 = 0b11011;
 const KBD_STACK_CAP: usize = 16;
 /// bound replies while a pty writer is temporarily unable to drain them
 const MAX_PENDING_RESPONSES: usize = 64 * 1024;
+/// text checked for UTF-8 at once, so that invalid bytes can't have the rest
+/// of a long read checked again for each of them
+const MAX_TEXT_RUN: usize = 1024;
 /// bound palette queries while the app is between output events
 const COLOR_QUERY_CAP: usize = 64;
 
@@ -233,9 +236,9 @@ impl Terminal {
         }
     }
 
-    /// `parser.advance(self, bytes)`, except that text between escape
-    /// sequences is printed a run at a time instead of through the parser. a
-    /// parser fed this way must not be advanced directly as well
+    /// `parser.advance(self, bytes)`, except that text is printed a run at a
+    /// time and plain SGR sequences are applied without going through the
+    /// parser. a parser fed this way must not be advanced directly as well
     pub fn feed(&mut self, parser: &mut vte::Parser, bytes: &[u8]) {
         let mut at = 0;
         while at < bytes.len() {
@@ -265,37 +268,89 @@ impl Terminal {
         }
     }
 
-    /// print and execute leading text, up to an escape or invalid UTF-8
+    /// print and execute leading text and SGR sequences, up to any other
+    /// escape or invalid UTF-8
     fn print_text(&mut self, bytes: &[u8]) -> usize {
         let mut rest = bytes;
         while let Some(&b) = rest.first() {
-            let run = |same: fn(&u8) -> bool| rest.iter().position(|b| !same(b)).unwrap_or(rest.len());
             let len = match b {
-                b' '..=b'~' => {
-                    let len = run(|b| matches!(b, b' '..=b'~'));
-                    self.print_ascii(&rest[..len]);
-                    len
-                }
-                0x1b => break,
+                0x1b => match self.sgr_sequence(rest) {
+                    Some(len) => len,
+                    None => break,
+                },
                 0..0x20 => {
                     self.execute(b);
                     1
                 }
-                0x7f.. => {
-                    let len = run(|b| *b >= 0x7f);
-                    let Ok(text) = std::str::from_utf8(&rest[..len]) else { break };
-                    for c in text.chars() {
-                        match c {
-                            '\u{80}'..='\u{9f}' => self.execute(c as u8),
-                            _ => self.print(c),
+                _ => {
+                    let ascii = printable_len(rest);
+                    if rest.get(ascii).is_none_or(|b| *b < 0x7f) {
+                        self.print_ascii(&rest[..ascii]);
+                        ascii
+                    } else {
+                        let run = &rest[..rest.len().min(MAX_TEXT_RUN)];
+                        let run = &run[..run.iter().position(|b| *b < b' ').unwrap_or(run.len())];
+                        let text = run.utf8_chunks().next().map_or("", |chunk| chunk.valid());
+                        if text.is_empty() {
+                            break;
                         }
+                        self.print_str(text);
+                        text.len()
                     }
-                    len
                 }
             };
             rest = &rest[len..];
         }
         bytes.len() - rest.len()
+    }
+
+    fn print_str(&mut self, mut text: &str) {
+        let mapped = self.active_charset() == Charset::DecGraphics;
+        while let Some(c) = text.chars().next() {
+            let ascii = printable_len(text.as_bytes());
+            let len = if ascii > 0 && matches!(text.as_bytes().get(ascii), Some(0xcc | 0xcd)) {
+                // the last letter takes a combining mark (U+0300 to U+036F)
+                self.print_ascii(&text.as_bytes()[..ascii]);
+                ascii
+            } else {
+                let stored = if mapped || matches!(c, '\u{300}'..='\u{36f}') { 0 } else { self.grid.put_text(text) };
+                if stored > 0 {
+                    self.skip_opening_newline = false;
+                    self.last_print = text[..stored].chars().next_back();
+                    self.mark_dirty();
+                    stored
+                } else {
+                    match c {
+                        '\u{80}'..='\u{9f}' => self.execute(c as u8),
+                        _ => self.print(c),
+                    }
+                    c.len_utf8()
+                }
+            };
+            text = &text[len..];
+        }
+    }
+
+    /// apply an SGR sequence at the start of `bytes` and return its length.
+    /// None for anything the parser has to see: other sequences, colon
+    /// subparameters, a cut-off end, or more parameters than output uses
+    fn sgr_sequence(&mut self, bytes: &[u8]) -> Option<usize> {
+        let body = bytes.strip_prefix(b"\x1b[")?;
+        let mut params = [0u16; 16];
+        let mut last = 0;
+        for (at, &b) in body.iter().enumerate() {
+            match b {
+                b'0'..=b'9' => params[last] = params[last].saturating_mul(10).saturating_add((b - b'0').into()),
+                b';' if last + 1 < params.len() => last += 1,
+                b'm' => {
+                    self.apply_sgr(&params.each_ref().map(std::slice::from_ref)[..=last]);
+                    self.mark_dirty();
+                    return Some(at + 3);
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     fn print_ascii(&mut self, run: &[u8]) {
@@ -743,6 +798,14 @@ impl Terminal {
             i += 1;
         }
     }
+}
+
+/// how many bytes at the start are printable ASCII
+fn printable_len(bytes: &[u8]) -> usize {
+    let printable = |b: &u8| matches!(b, b' '..=b'~');
+    let (blocks, _) = bytes.as_chunks::<16>();
+    let whole = 16 * blocks.iter().take_while(|block| block.iter().fold(true, |all, b| all & printable(b))).count();
+    whole + bytes[whole..].iter().take_while(|b| printable(b)).count()
 }
 
 fn parse_ext_color_slice(s: &[u16]) -> Option<Color> {

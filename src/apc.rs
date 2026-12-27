@@ -16,6 +16,12 @@ enum State {
     ApcEsc,
 }
 
+/// whether `ESC _` is anywhere in the chunk. nearly every read says no, so it
+/// looks at all of it without an early exit, which the compiler vectorizes
+fn has_apc(chunk: &[u8]) -> bool {
+    chunk.iter().zip(chunk.iter().skip(1)).fold(false, |found, (&a, &b)| found | ((a == 0x1b) & (b == 0x5f)))
+}
+
 #[derive(Default)]
 pub struct ApcScanner {
     state: State,
@@ -59,7 +65,7 @@ impl ApcScanner {
         self.kitty.clear();
         if self.state == State::Normal
             && chunk.last() != Some(&0x1b)
-            && !chunk.windows(2).any(|pair| pair == [0x1b, 0x5f])
+            && !has_apc(chunk)
         {
             return (chunk, &self.kitty);
         }
