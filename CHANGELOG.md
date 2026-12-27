@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.6.2 - 2026-12-27
+
+### Memory and speed
+- Scrollback is stored as text with style runs, so a long history takes much less memory.
+- Printed text goes to the screen in runs, and shell output is queued by bytes.
+- Typing at a prompt or running a command redraws only what changed instead of the whole window.
+- The cursor stops blinking after the system's caret timeout, and the config files are watched instead of checked every second, so an idle window rests.
+- The glyph atlas keeps no copy in main memory, and hinting data is dropped after each frame.
+- Linux: only the graphics driver the window uses stays loaded, and the X11 clipboard opens on the first copy or paste.
+
+### Fixes
+- Wayland: shells keep running while the window is hidden.
+- Restoring a session keeps its history and the panes that survived, and reopening a closed tab can be retried when it fails.
+- Renaming stays with the tab it began on, and a read-only pane stays read-only when its shell restarts.
+- The broadcast indicator matches across windows.
+- IME input goes only to a focused terminal.
+- The font picker saves the font you chose instead of the one being previewed; pickers keep the keyboard selection and fit short windows.
+- A context menu in a narrow window no longer crashes.
+
 ## 0.6.1 - 2026-12-17
 
 ### Memory and speed
