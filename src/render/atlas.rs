@@ -1,4 +1,5 @@
 use crate::fxhash::FxHashMap;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use cosmic_text::{
@@ -194,7 +195,8 @@ pub struct GlyphAtlas {
     icon_cache: FxHashMap<(super::icons::Icon, u32, u32), Option<AtlasGlyph>>,
     /// composited grapheme-cluster glyphs, keyed by a string whose first char
     /// encodes bold/italic so the lookup borrows `&str` (no per-hit allocation)
-    cluster_cache: FxHashMap<String, Option<AtlasGlyph>>,
+    /// keyed by text programs print, so it needs the seeded std hasher
+    cluster_cache: HashMap<String, Option<AtlasGlyph>>,
     /// opentype features the terminal font shapes with (`font_features=`)
     features: FontFeatures,
     /// reused scratch for the cluster lookup key (style prefix + cluster text)
@@ -309,7 +311,7 @@ impl GlyphAtlas {
             font_scan: None,
             cache: FxHashMap::default(),
             icon_cache: FxHashMap::default(),
-            cluster_cache: FxHashMap::default(),
+            cluster_cache: HashMap::new(),
             features: FontFeatures::new(),
             cluster_key: String::new(),
             image_cache: FxHashMap::default(),

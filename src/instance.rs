@@ -413,7 +413,82 @@ fn pipe_name() -> String {
 
 #[cfg(windows)]
 fn open_pipe() -> io::Result<std::fs::File> {
-    std::fs::OpenOptions::new().read(true).write(true).open(pipe_name())
+    open_pipe_at(&pipe_name())
+}
+
+#[cfg(windows)]
+fn open_pipe_at(name: &str) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+
+    let pipe = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        // the server may learn who connected but not act as them
+        .security_qos_flags(SECURITY_IDENTIFICATION.0)
+        .open(name)?;
+    // the name is guessable, so another account may have taken it first
+    if !pipe_owner_is_user(&pipe)? {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "launch owner mismatch"));
+    }
+    Ok(pipe)
+}
+
+/// whether this account made the pipe. an elevated process owns what it makes as
+/// its administrators group, so the token's own default owner counts too
+#[cfg(windows)]
+fn pipe_owner_is_user(pipe: &std::fs::File) -> io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+    use windows::Win32::Security::{
+        EqualSid, GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        TOKEN_INFORMATION_CLASS, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let failed = |error: windows::core::Error| io::Error::other(error.to_string());
+    let mut owner = PSID::default();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        GetSecurityInfo(
+            HANDLE(pipe.as_raw_handle()),
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            Some(&mut owner),
+            None,
+            None,
+            None,
+            Some(&mut descriptor),
+        )
+        .ok()
+        .map_err(failed)?;
+    }
+    // owner points into the descriptor
+    let _descriptor = PipeSecurity(descriptor);
+
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.map_err(failed)?;
+    let read = |class: TOKEN_INFORMATION_CLASS| {
+        // a sid is at most 68 bytes, behind a pointer to it and its attributes. the
+        // pointer is into this buffer, which must not move
+        let mut info = vec![0u64; 16];
+        let mut len = 0;
+        unsafe {
+            GetTokenInformation(token, class, Some(info.as_mut_ptr().cast()), (info.len() * 8) as u32, &mut len)
+        }
+        .map(|()| info)
+    };
+    let (user, default_owner) = (read(TokenUser), read(TokenOwner));
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+    let (user, default_owner) = (user.map_err(failed)?, default_owner.map_err(failed)?);
+    unsafe {
+        let user = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        let default_owner = (*default_owner.as_ptr().cast::<TOKEN_OWNER>()).Owner;
+        Ok(EqualSid(owner, user).is_ok() || EqualSid(owner, default_owner).is_ok())
+    }
 }
 
 #[cfg(windows)]
@@ -450,6 +525,11 @@ fn pipe_security() -> io::Result<PipeSecurity> {
 
 #[cfg(windows)]
 fn create_pipe(first: bool) -> io::Result<WinPipe> {
+    create_pipe_at(&pipe_name(), first)
+}
+
+#[cfg(windows)]
+fn create_pipe_at(name: &str, first: bool) -> io::Result<WinPipe> {
     use std::os::windows::io::FromRawHandle;
     use windows::Win32::Storage::FileSystem::{
         FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
@@ -461,7 +541,7 @@ fn create_pipe(first: bool) -> io::Result<WinPipe> {
     use windows::Win32::Security::SECURITY_ATTRIBUTES;
     use windows::core::PCWSTR;
 
-    let name: Vec<u16> = pipe_name().encode_utf16().chain(std::iter::once(0)).collect();
+    let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     let flags = if first {
         PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED
     } else {
@@ -725,6 +805,21 @@ mod tests {
             remote: false,
         };
         assert!(encode(&request).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_launch_goes_only_to_a_pipe_this_account_made() {
+        let name = format!(r"\\.\pipe\termie-owner-test-{}", std::process::id());
+        let _server = create_pipe_at(&name, true).unwrap();
+        open_pipe_at(&name).unwrap();
+
+        // the service manager's pipe is open to every account but belongs to the system
+        let foreign = std::fs::OpenOptions::new().read(true).write(true).open(r"\\.\pipe\ntsvcs");
+        if let Ok(foreign) = foreign {
+            let elevated = crate::win::is_elevated();
+            assert!(elevated || !pipe_owner_is_user(&foreign).unwrap());
+        }
     }
 
     struct Duplex {
