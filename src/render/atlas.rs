@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use cosmic_text::{
-    Attrs, Buffer, Family, FeatureTag, FontFeatures, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent,
+    Attrs, Buffer, CacheKey, Family, FeatureTag, FontFeatures, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent, SwashImage,
     Weight,
 };
 
@@ -864,7 +864,7 @@ impl GlyphAtlas {
         self.scaled = true;
         // The atlas caches the packed result, so swash's own image cache
         // would only hold a second copy of every glyph for the process life.
-        let image = self.swash.get_image_uncached(&mut self.font_system, cache_key)?;
+        let image = self.glyph_image(cache_key, text)?;
         let w = image.placement.width;
         let h = image.placement.height;
         if w == 0 || h == 0 {
@@ -878,6 +878,37 @@ impl GlyphAtlas {
             to_alpha(&image.data, w as usize, h as usize, image.content)
         };
         Some((w, h, image.placement.left, image.placement.top, is_color, pixels))
+    }
+
+    /// a glyph's image, for a glyph of `text`. the bundled bold and italic files
+    /// leave out the icon outlines they share with the regular one, which then
+    /// draws them
+    fn glyph_image(&mut self, key: CacheKey, text: &str) -> Option<SwashImage> {
+        let image = self.swash.get_image_uncached(&mut self.font_system, key);
+        if image.as_ref().is_some_and(|image| image.placement.width > 0) {
+            return image;
+        }
+        match self.regular_icon(key, text) {
+            Some(regular) => self.swash.get_image_uncached(&mut self.font_system, regular),
+            None => image,
+        }
+    }
+
+    /// the same icon in the regular face of the bundled family
+    fn regular_icon(&mut self, key: CacheKey, text: &str) -> Option<CacheKey> {
+        let icon = text.chars().find(|c| matches!(c, '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..))?;
+        let bundled = |(name, _): &(String, _)| name == self.default_family;
+        let db = self.font_system.db();
+        if !db.face(key.font_id)?.families.iter().any(bundled) {
+            return None;
+        }
+        let families = [cosmic_text::fontdb::Family::Name(self.default_family)];
+        let regular = db.query(&cosmic_text::fontdb::Query { families: &families, ..Default::default() })?;
+        let mut glyph = |face, weight| Some(self.font_system.get_font(face, weight)?.as_swash().charmap().map(icon));
+        if glyph(key.font_id, key.font_weight)? != key.glyph_id {
+            return None;
+        }
+        Some(CacheKey { font_id: regular, glyph_id: glyph(regular, Weight::NORMAL)?, font_weight: Weight::NORMAL, ..key })
     }
 
     /// fetch (and cache) a composited glyph for a grapheme cluster (base char +
@@ -1114,7 +1145,7 @@ impl GlyphAtlas {
         let mut single = None;
         if keys.len() == 1 {
             let (w, h, left, top, pixels) = {
-                let img = self.swash.get_image_uncached(&mut self.font_system, keys[0].1);
+                let img = self.glyph_image(keys[0].1, text);
                 match img {
                     Some(i) if matches!(i.content, SwashContent::Color) => (
                         i.placement.width,
@@ -1154,7 +1185,7 @@ impl GlyphAtlas {
             let extracted = {
                 let img = match single.take() {
                     Some(img) => img,
-                    None => self.swash.get_image_uncached(&mut self.font_system, ck),
+                    None => self.glyph_image(ck, text),
                 };
                 let Some(img) = img else {
                     continue;
@@ -1620,6 +1651,25 @@ mod tests {
             .collect();
         let want = [("zero", 1), ("ss01", 1), ("calt", 0), ("cv01", 2)].map(|(t, v)| (t.to_string(), v));
         assert_eq!(tags, want);
+    }
+
+    #[test]
+    fn icons_look_the_same_in_every_style() {
+        let mut atlas = GlyphAtlas::new(16.0, 13.0, 1.0, None, 1.32);
+        for icon in ['\u{E725}', '\u{F015}', '\u{F07B}', '\u{F02A2}'] {
+            let mut draw = |bold, italic| {
+                atlas.forget_glyphs();
+                let alone = atlas.get(GlyphKey { font: FontId::Content, c: icon, bold, italic }).unwrap();
+                let cluster = atlas.get_cluster(&icon.to_string(), bold, italic).unwrap();
+                let pixels: Vec<_> = atlas.mono_pending.iter().map(|patch| patch.pixels.clone()).collect();
+                (alone, cluster, pixels)
+            };
+            let regular = draw(false, false);
+            assert_eq!(regular.2.len(), 2);
+            for (bold, italic) in [(true, false), (false, true), (true, true)] {
+                assert!(draw(bold, italic) == regular, "{icon:?} bold {bold} italic {italic}");
+            }
+        }
     }
 
     #[test]

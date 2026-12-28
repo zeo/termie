@@ -20,6 +20,9 @@ project (https://github.com/ryanoasis/nerd-fonts). The constituent icon sets
 carry their own permissive licenses (MIT, OFL, and others) as documented by
 that project.
 
+The bold and italic files are modified: icon outlines identical to the regular
+file's are left out, and termie draws those icons from the regular file.
+
 ### Source Sans 3 (Regular, Medium)
 
 Copyright 2010-2022 Adobe (http://www.adobe.com/), with Reserved Font Name
