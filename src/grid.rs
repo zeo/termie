@@ -1853,10 +1853,12 @@ impl Grid {
         }
     }
 
-    pub fn scroll_view(&mut self, delta: isize) {
+    /// scroll `delta` rows back into history; false at the end of it
+    pub fn scroll_view(&mut self, delta: isize) -> bool {
         let max = self.scrollback.len();
         let cur = self.view_offset as isize;
         self.view_offset = cur.saturating_add(delta).clamp(0, max as isize) as usize;
+        self.view_offset as isize != cur
     }
 
     /// linear text within [start, end] as (absolute line id, col), trailing

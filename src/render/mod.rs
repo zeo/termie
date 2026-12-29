@@ -1111,8 +1111,8 @@ pub struct Renderer {
     /// reallocated, each build) to avoid per-frame heap churn on the hot path
     scratch: Vec<Instance>,
     /// what the last frame drew, kept only while a running command's dot
-    /// breathes or the cursor blinks so the next frame can redraw just what
-    /// moved
+    /// breathes, the cursor blinks, a button fades or a selection is dragged,
+    /// so the next frame can redraw just what moved
     shown: Vec<Instance>,
     /// that frame's pixels, and how many whole frames in a row it ends. the
     /// first is drawn here as well, ready for the next small change; from the
@@ -1155,6 +1155,8 @@ pub struct Renderer {
     blink_since: Instant,
     /// the focused pane's cursor is on screen and allowed to blink
     cursor_blinks: bool,
+    /// the pointer is dragging out a selection
+    selecting: bool,
     /// independent clock for the power-on reveal, restarted the moment the
     /// window is shown so the whole animation plays in view (the gpu-init wait
     /// would otherwise eat most of it before the first visible frame)
@@ -2011,6 +2013,7 @@ impl Renderer {
             start: Instant::now(),
             blink_since: Instant::now(),
             cursor_blinks: false,
+            selecting: false,
             reveal_start: Instant::now(),
             hovered: None,
             hover_since: None,
@@ -2930,9 +2933,11 @@ impl Renderer {
     }
 
     /// the wake a cursor that `blinks` on screen still owes, if any. no frame
-    /// follows the last fade, so the kept one is dropped here
-    pub fn cursor_wake(&mut self, blinks: bool) -> Option<u64> {
+    /// has to follow the last fade or the end of a drag that was `selecting`
+    /// text, so the kept one is dropped here
+    pub fn cursor_wake(&mut self, blinks: bool, selecting: bool) -> Option<u64> {
         self.cursor_blinks = blinks;
+        self.selecting = selecting;
         let wake = self.cursor_wake_ms().filter(|_| blinks);
         if wake.is_none() && !self.patches_frames() {
             self.shown = Vec::new();
@@ -7281,9 +7286,13 @@ impl Renderer {
 
     /// a running command's dot repaints the window 20 times a second, often
     /// with nothing else moving, and so do typing and the cursor's fades at a
-    /// prompt. any other time the kept frame isn't worth its memory
+    /// prompt, a dragged selection and the glow of a button under the pointer.
+    /// any other time the kept frame isn't worth its memory
     fn patches_frames(&self) -> bool {
-        let moving = self.ambient_wake_ms() == Some(BREATH_MS) || (self.cursor_blinks && self.cursor_wake_ms().is_some());
+        let moving = self.selecting
+            || self.hover_animating()
+            || self.ambient_wake_ms() == Some(BREATH_MS)
+            || (self.cursor_blinks && self.cursor_wake_ms().is_some());
         moving && self.config.usage.contains(wgpu::TextureUsages::COPY_DST)
     }
 
@@ -8635,7 +8644,7 @@ mod gpu_tests {
             r.start = r.start.checked_sub(std::time::Duration::from_millis(230)).unwrap();
             r.blink_since = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(190) * i).unwrap();
             let panes = [super::PaneView {
-                term: &term, rect, focused: true, sel: None, flash: 0.0, link: None,
+                term: &term, rect, focused: true, sel: r.selecting.then_some(((0, 3), (i as usize, 30), false)), flash: 0.0, link: None,
                 theme: None, status: 1, preedit: None,
             }];
             let frame = r.render_rgba(&panes, true, false, false).unwrap();
@@ -8670,12 +8679,27 @@ mod gpu_tests {
         let Some((mut r, _guard)) = super::headless_for_tests(960, 320, 1.25) else {
             return;
         };
-        assert!(r.cursor_wake(true).is_some());
+        assert!(r.cursor_wake(true, false).is_some());
         let (off, left) = draw_steps(&mut r, &["", "g", "i", "t", " ", "status", "\x08\x1b[K", "\r\n$ ", "", ""]);
         assert_eq!(off, 0);
         assert!(left[1..].iter().all(|kept| *kept == Some(0)), "{left:?}");
         r.blink_since = r.blink_since.checked_sub(std::time::Duration::from_secs(60)).unwrap();
-        assert!(r.cursor_wake(true).is_none());
+        assert!(r.cursor_wake(true, false).is_none());
+        assert!(r.kept_frame.is_none() && r.shown.is_empty());
+    }
+
+    #[test]
+    fn a_dragged_selection_patches_frames_until_it_is_let_go() {
+        let Some((mut r, _guard)) = super::headless_for_tests(960, 320, 1.25) else {
+            return;
+        };
+        r.set_cursor_blink(false);
+        assert!(r.cursor_wake(false, true).is_none());
+        let text: String = (0..9).map(|i| format!("\x1b[{};1H{i} the quick brown fox jumps over the lazy dog", i + 1)).collect();
+        let (off, left) = draw_steps(&mut r, &[&text, "", "", "", "", ""]);
+        assert!(off <= 1, "{off}");
+        assert!(left[1..].iter().all(|kept| *kept == Some(0)), "{left:?}");
+        assert!(r.cursor_wake(false, false).is_none());
         assert!(r.kept_frame.is_none() && r.shown.is_empty());
     }
 

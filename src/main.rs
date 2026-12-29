@@ -5588,14 +5588,16 @@ impl App {
     /// main window, so without this a satellite animation would stall until the
     /// next incidental event. returns true if any satellite is still animating, so
     /// the caller keeps the ~60fps tick alive until they settle
-    fn pump_satellite_redraws(&self) -> bool {
+    fn pump_satellite_redraws(&mut self) -> bool {
         let mut any = false;
-        for s in &self.satellites {
-            if let (Some(w), Some(r)) = (s.window.as_ref(), s.renderer.as_ref())
-                && r.animating()
-            {
-                w.request_redraw();
-                any = true;
+        for s in &mut self.satellites {
+            if let (Some(w), Some(r)) = (s.window.as_ref(), s.renderer.as_mut()) {
+                if r.animating() {
+                    w.request_redraw();
+                    any = true;
+                } else {
+                    r.cursor_wake(false, self.selecting);
+                }
             }
         }
         any
@@ -5994,6 +5996,16 @@ impl App {
         };
         let mag = 1 + (over.abs() / 24.0) as isize;
         Some(mag.min(8) * over.signum() as isize)
+    }
+
+    /// move the free end of a drag selection to the cell under the pointer.
+    /// true when that is another cell, None when no selection can follow
+    fn stretch_selection(&mut self) -> Option<bool> {
+        let (row, col) = self.cell_in_focused(self.pw.cursor.x as f32, self.pw.cursor.y as f32)?;
+        let grid = self.focused_grid()?;
+        let (end, reflow_gen) = ((grid.viewport_to_abs(row), col), grid.reflow_gen);
+        let sel = self.selection.as_mut().filter(|sel| sel.reflow_gen == reflow_gen)?;
+        Some(std::mem::replace(&mut sel.end, end) != end)
     }
 
     /// the web url under a pixel position in the focused pane, as
@@ -12170,18 +12182,13 @@ impl App {
                 self.redraw();
             }
         } else if self.selecting {
-            if let (Some(mut sel), Some((row, col))) =
-                (self.selection, self.cell_in_focused(px, py))
-                && let Some((abs, reflow_gen)) =
-                    self.focused_grid().map(|g| (g.viewport_to_abs(row), g.reflow_gen))
-                && sel.reflow_gen == reflow_gen
-            {
-                sel.end = (abs, col);
-                self.selection = Some(sel);
+            if let Some(moved) = self.stretch_selection() {
                 // dragging past the pane's top/bottom edge arms the autoscroll
                 // tick in about_to_wait, which keeps extending while held there
                 self.sel_autoscroll = self.sel_edge_speed(py);
-                self.redraw();
+                if moved {
+                    self.redraw();
+                }
             }
         } else {
             if let Some(r) = self.pw.renderer.as_mut() {
@@ -12288,8 +12295,9 @@ impl App {
                             p.term.using_alt,
                             !p.term.grid.scrollback.is_empty(),
                         ) {
-                            p.term.grid.scroll_view(step as isize);
-                            self.redraw();
+                            if p.term.grid.scroll_view(step as isize) {
+                                self.redraw();
+                            }
                         } else if p.term.alt_scroll {
                             // the alt screen has no scrollback: translate the
                             // wheel to arrow keys (the default-on "alternate
@@ -14420,20 +14428,10 @@ impl ApplicationHandler<UserEvent> for App {
         {
             if self.sel_scroll_at.map(|t| Instant::now() >= t).unwrap_or(true) {
                 self.sel_scroll_at = Some(Instant::now() + Duration::from_millis(30));
-                if let Some(g) = self.focused_grid_mut() {
-                    g.scroll_view(speed);
+                let scrolled = self.focused_grid_mut().is_some_and(|g| g.scroll_view(speed));
+                if self.stretch_selection() == Some(true) || scrolled {
+                    self.redraw();
                 }
-                let (cx, cy) = (self.pw.cursor.x as f32, self.pw.cursor.y as f32);
-                if let (Some(mut sel), Some((row, col))) =
-                    (self.selection, self.cell_in_focused(cx, cy))
-                    && let Some((abs, reflow_gen)) =
-                        self.focused_grid().map(|g| (g.viewport_to_abs(row), g.reflow_gen))
-                    && sel.reflow_gen == reflow_gen
-                {
-                    sel.end = (abs, col);
-                    self.selection = Some(sel);
-                }
-                self.redraw();
             }
             if let Some(t) = self.sel_scroll_at {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(t));
@@ -14493,7 +14491,7 @@ impl ApplicationHandler<UserEvent> for App {
             // the soft cursor blink only wakes for its fades; a running
             // command's dot and timer wake slowly; otherwise sleep
             let blinks = self.pw.focused && self.blinking_cursor_on_screen();
-            let blink = self.pw.renderer.as_mut().and_then(|r| r.cursor_wake(blinks)).map(|ms| ms.max(33));
+            let blink = self.pw.renderer.as_mut().and_then(|r| r.cursor_wake(blinks, self.selecting)).map(|ms| ms.max(33));
             let r = self.pw.renderer.as_ref();
             let ms = blink.into_iter().chain(r.and_then(|r| r.ambient_wake_ms())).min();
             let (redraw, wait) = idle_frame_wait(&mut self.idle_frame_at, Instant::now(), ms, || {
