@@ -3229,15 +3229,10 @@ impl Grid {
     }
 
     fn blank_cell(&self) -> Cell {
-        // erasing uses the current background color per the VT spec
-        Cell {
-            c: ' ',
-            fg: self.cursor.fg,
-            bg: self.cursor.bg,
-            attrs: Attrs::default(),
-            link: 0,
-            cluster: 0,
-        }
+        // erasing uses the current background color per the VT spec. without
+        // one the cell is a default cell, which reflow and history can trim
+        let fg = if self.cursor.bg == Color::DefaultBg { Color::Default } else { self.cursor.fg };
+        Cell { fg, bg: self.cursor.bg, ..BLANK }
     }
 
     /// set the active OSC 8 hyperlink (None or empty ends it); printed cells
@@ -5619,6 +5614,21 @@ mod tests {
         g.resize(5, 20);
         assert_eq!(row_text(&g, 0), "01234567890123456789");
         assert_eq!(row_text(&g, 1), "0123456789");
+    }
+
+    #[test]
+    fn narrowing_leaves_no_blank_row_after_a_line_erased_in_color() {
+        let mut g = Grid::new(4, 20);
+        g.cursor.fg = Color::Indexed(1);
+        for line in ["one", "two"] {
+            g.erase_in_line(0);
+            g.put_ascii(line.as_bytes());
+            g.carriage_return();
+            g.linefeed();
+        }
+        g.resize(4, 10);
+        assert_eq!([0, 1, 2].map(|r| row_text(&g, r)), ["one", "two", ""]);
+        assert!(g.scrollback.is_empty());
     }
 
     #[test]
