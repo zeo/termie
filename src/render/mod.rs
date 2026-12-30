@@ -1135,6 +1135,11 @@ pub struct Renderer {
     /// second on they go straight to the window and leave this stale. made once
     /// a small change has been seen
     kept_frame: Option<(wgpu::Texture, u8)>,
+    /// a software driver spends most of a whole frame shading the window's
+    /// background wash, so there a strip of it is drawn once and copied
+    software: bool,
+    /// that strip, as tall as the window, and the colors it runs between
+    wash_strip: Option<(wgpu::Texture, [Rgb; 2])>,
     /// persistent pane-origin buffer reused across frames, same idea as scratch
     pane_scratch: Vec<PaneInfo>,
 
@@ -1414,6 +1419,13 @@ fn best_backend<T>(
 fn surface_usage(caps: &wgpu::SurfaceCapabilities) -> wgpu::TextureUsages {
     wgpu::TextureUsages::RENDER_ATTACHMENT | (caps.usages & wgpu::TextureUsages::COPY_DST)
 }
+
+fn is_software(device: &wgpu::Device) -> bool {
+    device.adapter_info().device_type == wgpu::DeviceType::Cpu
+}
+
+/// width of the strip of background wash a software driver copies from
+const WASH_STRIP: u32 = 64;
 
 enum AtlasRows {
     Mono(u32),
@@ -1891,6 +1903,8 @@ impl Renderer {
         // swap in the new device-owned handles; every cpu field (fonts, palette,
         // tabs, ...) is preserved so the ui state survives
         self.surface = Some(surface);
+        self.software = is_software(&device);
+        self.wash_strip = None;
         self.device = device;
         self.queue = queue;
         self.config = config;
@@ -1981,6 +1995,8 @@ impl Renderer {
         let mut r = Renderer {
             surface,
             offscreen: None,
+            software: is_software(&device),
+            wash_strip: None,
             device,
             queue,
             config,
@@ -7264,6 +7280,7 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("encoder"),
             });
+        self.draw_wash_strip(&mut encoder, clear_alpha, quads);
         if damage.is_some() || matches!(self.kept_frame, Some((_, 0))) {
             let (kept, wholes) = self.kept_frame.take().unwrap_or_else(|| {
                 let texture = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -7273,7 +7290,7 @@ impl Renderer {
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
                     format: self.config.format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
                 });
                 (texture, 2)
@@ -7312,6 +7329,29 @@ impl Renderer {
         moving && self.config.usage.contains(wgpu::TextureUsages::COPY_DST)
     }
 
+    /// have a strip of the frame's background ready to copy from, where that
+    /// is cheaper than shading it
+    fn draw_wash_strip(&mut self, encoder: &mut wgpu::CommandEncoder, clear_alpha: f64, quads: &[Instance]) {
+        let wash = [self.palette.bg, self.palette.bg2];
+        let current = |(strip, colors): &(wgpu::Texture, _)| strip.height() == self.config.height && *colors == wash;
+        if !self.software || !self.config.usage.contains(wgpu::TextureUsages::COPY_DST) || self.wash_strip.as_ref().is_some_and(current) {
+            return;
+        }
+        self.wash_strip = None;
+        let strip = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("wash-strip"),
+            size: wgpu::Extent3d { width: WASH_STRIP, height: self.config.height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        self.encode_cells(encoder, &strip, clear_alpha, &quads[..1], None);
+        self.wash_strip = Some((strip, wash));
+    }
+
     /// draw the uploaded instances, over the pixels already there and only
     /// inside `areas` when given
     fn encode_cells(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::Texture, clear_alpha: f64, quads: &[Instance], areas: Option<&[[u32; 4]]>) {
@@ -7324,13 +7364,26 @@ impl Renderer {
             b: bg[2] as f64 * clear_alpha,
             a: clear_alpha,
         };
+        // whole frames only: damaged areas can overlap, so each one has to lay
+        // its own background right before its quads
+        let strip = self.wash_strip.as_ref().filter(|_| areas.is_none());
+        if let Some((strip, _)) = strip {
+            for x in (0..target.width()).step_by(WASH_STRIP as usize) {
+                encoder.copy_texture_to_texture(
+                    strip.as_image_copy(),
+                    wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d { x, y: 0, z: 0 }, ..target.as_image_copy() },
+                    wgpu::Extent3d { width: WASH_STRIP.min(target.width() - x), ..target.size() },
+                );
+            }
+        }
+        let first = u32::from(strip.is_some());
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("cell-pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &view,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: if areas.is_some() { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(clear) },
+                    load: if areas.is_some() || first > 0 { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(clear) },
                     store: wgpu::StoreOp::Store,
                 },
                 depth_slice: None,
@@ -7365,7 +7418,7 @@ impl Renderer {
             // everything up to `start` is the terminal/chrome + fixed panel
             // (full surface); the body after it is clipped to the panel
             Some((start, clip)) if start < total => {
-                pass.draw(0..6, 0..start);
+                pass.draw(0..6, first..start);
                 let (w, h) = (self.config.width as f32, self.config.height as f32);
                 let sx = clip[0].clamp(0.0, w);
                 let sy = clip[1].clamp(0.0, h);
@@ -7379,7 +7432,7 @@ impl Renderer {
                     pass.draw(0..6, start..total);
                 }
             }
-            _ => pass.draw(0..6, 0..total),
+            _ => pass.draw(0..6, first..total),
         }
     }
 
@@ -8708,6 +8761,34 @@ mod gpu_tests {
         r.set_tab_status(vec![0, 0]);
         r.render_rgba(&[], true, false, false).unwrap();
         assert!(r.kept_frame.is_none() && r.shown.is_empty());
+    }
+
+    #[test]
+    fn a_copied_background_matches_a_shaded_one() {
+        let Some((mut r, _guard)) = super::headless_for_tests(970, 310, 1.25) else {
+            return;
+        };
+        r.settle_reveal();
+        for (theme, height) in [(super::ThemeId::Instrument, 310), (super::ThemeId::Paper, 310), (super::ThemeId::Paper, 260)] {
+            r.set_theme(theme);
+            if r.config.height != height {
+                r.resize(970, height);
+                r.offscreen = super::Renderer::new_headless_on(r.device.clone(), r.queue.clone(), 970, height, 14.0, 12.0, 1.25).offscreen;
+            }
+            let (target, _) = r.offscreen.clone().unwrap();
+            let [copied, shaded] = [true, false].map(|software| {
+                r.software = software;
+                if !software {
+                    r.wash_strip = None;
+                }
+                let (instances, _) = r.stage_frame(&[], &[], true, false, false);
+                r.draw_frame(&target, 1.0, &instances, None);
+                assert_eq!(r.wash_strip.is_some(), software);
+                r.read_offscreen()
+            });
+            let off = copied.iter().zip(&shaded).map(|(a, b)| a.abs_diff(*b)).max();
+            assert!(off <= Some(1), "{off:?}");
+        }
     }
 
     #[test]
