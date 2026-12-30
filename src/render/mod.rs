@@ -414,8 +414,8 @@ const BREATH_MS: u64 = 50;
 /// a frame that drops and adds more quads than this is drawn whole
 const MAX_PATCHED: usize = 256;
 
-/// every quad is drawn again for each damaged area, which costs about as much
-/// as shading this many pixels
+/// finding the quads of a damaged area and drawing them on their own costs at
+/// most about as much as shading this many pixels
 const AREA_COST: u64 = 16384;
 
 /// the runs of quads that differ between two frames, as they were and as they
@@ -473,6 +473,22 @@ fn damaged_areas(before: &[Instance], after: &[Instance], changed: &[[Range<usiz
     }
     let cost: u64 = areas.iter().map(|&a| size(a) + AREA_COST).sum();
     (cost * 2 <= screen[0] as u64 * screen[1] as u64).then_some(areas)
+}
+
+/// the runs of quads that can paint inside an area. a short gap stays in its
+/// run, since the quads cost less than another draw call
+fn quads_inside(quads: &[Instance], [left, top, right, bottom]: [u32; 4]) -> Vec<Range<u32>> {
+    let mut runs: Vec<Range<u32>> = Vec::new();
+    for (i, Instance { pos: [x, y], size: [w, h], .. }) in (0..).zip(quads) {
+        if x + w <= left as f32 || *x >= right as f32 || y + h <= top as f32 || *y >= bottom as f32 {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(run) if i - run.end < 32 => run.end = i + 1,
+            _ => runs.push(i..i + 1),
+        }
+    }
+    runs
 }
 
 /// the status bar's left cluster and command readout, fed by the app from the
@@ -7187,7 +7203,7 @@ impl Renderer {
         let Some(frame) = frame else {
             return Ok(());
         };
-        self.draw_frame(&frame.texture, self.bg_alpha as f64, instances.len(), damage.as_deref());
+        self.draw_frame(&frame.texture, self.bg_alpha as f64, &instances, damage.as_deref());
         // on wayland this holds the next redraw request until the compositor
         // wants another frame, which it never does while the window is hidden
         if let Some(w) = &self.window {
@@ -7240,9 +7256,9 @@ impl Renderer {
         (instances, damage)
     }
 
-    /// draw the `count` staged quads into `target`: whole, or for a small change
+    /// draw the staged quads into `target`: whole, or for a small change
     /// only the damaged areas of the kept frame, which is then copied over
-    fn draw_frame(&mut self, target: &wgpu::Texture, clear_alpha: f64, count: usize, damage: Option<&[[u32; 4]]>) {
+    fn draw_frame(&mut self, target: &wgpu::Texture, clear_alpha: f64, quads: &[Instance], damage: Option<&[[u32; 4]]>) {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -7262,11 +7278,11 @@ impl Renderer {
                 });
                 (texture, 2)
             });
-            self.encode_cells(&mut encoder, &kept, clear_alpha, count, damage.filter(|_| wholes < 2));
+            self.encode_cells(&mut encoder, &kept, clear_alpha, quads, damage.filter(|_| wholes < 2));
             encoder.copy_texture_to_texture(kept.as_image_copy(), target.as_image_copy(), target.size());
             self.kept_frame = Some((kept, u8::from(damage.is_none())));
         } else {
-            self.encode_cells(&mut encoder, target, clear_alpha, count, None);
+            self.encode_cells(&mut encoder, target, clear_alpha, quads, None);
             if let Some((_, wholes)) = &mut self.kept_frame {
                 *wholes = 2;
             }
@@ -7298,7 +7314,7 @@ impl Renderer {
 
     /// draw the uploaded instances, over the pixels already there and only
     /// inside `areas` when given
-    fn encode_cells(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::Texture, clear_alpha: f64, count: usize, areas: Option<&[[u32; 4]]>) {
+    fn encode_cells(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::Texture, clear_alpha: f64, quads: &[Instance], areas: Option<&[[u32; 4]]>) {
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
         // premultiplied clear: the empty field is the glassy warm-dark
         let bg = self.palette.bg.to_linear_f32();
@@ -7324,7 +7340,7 @@ impl Renderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        if count == 0 {
+        if quads.is_empty() {
             return;
         }
         pass.set_pipeline(&self.pipeline);
@@ -7334,11 +7350,14 @@ impl Renderer {
         // clamp the drawn range to the live buffer capacity so a count vs
         // buffer-size desync can never feed an oversized range to wgpu
         // (which, with panic=abort, would take the process down)
-        let total = (count as u32).min(self.instance_capacity as u32);
+        let total = (quads.len() as u32).min(self.instance_capacity as u32);
         if let Some(areas) = areas {
-            for &[left, top, right, bottom] in areas {
+            for &area in areas {
+                let [left, top, right, bottom] = area;
                 pass.set_scissor_rect(left, top, right - left, bottom - top);
-                pass.draw(0..6, 0..total);
+                for run in quads_inside(&quads[..total as usize], area) {
+                    pass.draw(0..6, run);
+                }
             }
             return;
         }
@@ -7489,7 +7508,7 @@ impl Renderer {
         };
         let before = std::mem::take(&mut self.shown);
         let (instances, damage) = self.stage_frame(&before, panes, focused, maximized, bare);
-        self.draw_frame(&target, 1.0, instances.len(), damage.as_deref());
+        self.draw_frame(&target, 1.0, &instances, damage.as_deref());
         self.keep_instances(before, instances);
         Ok(self.read_offscreen())
     }
@@ -7697,6 +7716,21 @@ mod tests {
         let [old, new] = [0.0, 1.0].map(|y| vec![quad(0.0, y); super::MAX_PATCHED / 2 + 1]);
         assert_eq!(super::changed_quads(&old, &new[1..]), None);
         assert!(super::changed_quads(&old[1..], &new[1..]).is_some());
+    }
+
+    #[test]
+    fn only_quads_that_reach_an_area_are_drawn_there() {
+        let mut quads = Vec::new();
+        for i in 0..100 {
+            Renderer::push_rect(&mut quads, 0.0, i as f32 * 10.0, 8.5, 10.0, super::Rgb::new(1, 2, 3), 1.0);
+        }
+        Renderer::push_rect(&mut quads, 0.0, 0.0, 900.0, 1000.0, super::Rgb::new(1, 2, 3), 0.5);
+        assert_eq!(super::quads_inside(&quads, [8, 20, 40, 30]), [2..3, 100..101]);
+        assert_eq!(super::quads_inside(&quads, [8, 19, 40, 31]), [1..4, 100..101]);
+        assert_eq!(super::quads_inside(&quads, [0, 0, 5, 15]), [0..2, 100..101]);
+        // the last quad is close enough to the 30 rows before it to share a draw
+        assert_eq!(super::quads_inside(&quads, [0, 680, 5, 980]).len(), 1);
+        assert_eq!(super::quads_inside(&quads, [900, 0, 950, 1000]), []);
     }
 
     #[test]
@@ -8651,7 +8685,9 @@ mod gpu_tests {
             left.push(r.kept_frame.as_ref().map(|(_, wholes)| *wholes));
             let (target, _) = r.offscreen.clone().unwrap();
             let kept = r.kept_frame.take();
-            r.draw_frame(&target, 1.0, r.shown.len(), None);
+            let quads = std::mem::take(&mut r.shown);
+            r.draw_frame(&target, 1.0, &quads, None);
+            r.shown = quads;
             r.kept_frame = kept;
             off = r.read_offscreen().iter().zip(&frame).map(|(a, b)| a.abs_diff(*b)).fold(off, u8::max);
         }
