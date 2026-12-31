@@ -183,6 +183,14 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// write_atomic, unless the file was just read as `saved` and says the same
+fn write_changed(path: &Path, saved: Option<&str>, bytes: &[u8]) -> std::io::Result<()> {
+    if saved.is_some_and(|text| text.as_bytes() == bytes) {
+        return Ok(());
+    }
+    write_atomic(path, bytes)
+}
+
 fn wheel_uses_local_scrollback(using_alt: bool, has_scrollback: bool) -> bool {
     !using_alt || has_scrollback
 }
@@ -4897,6 +4905,8 @@ struct App {
     /// debounce deadline for the session write; re-armed on every layout change
     /// so a burst (e.g. a divider drag) collapses to one write after it settles
     session_flush_at: Option<Instant>,
+    /// when a zoom that may still be going on is written to the config
+    config_flush_at: Option<Instant>,
     /// when the status-bar notification readout (OSC 9/777 text) expires
     notice_until: Option<Instant>,
     /// when the idle blink or running-dot frame is next due
@@ -5040,6 +5050,7 @@ impl App {
             lat: LatencyMeter::default(),
             session_dirty: false,
             session_flush_at: None,
+            config_flush_at: None,
             notice_until: None,
             idle_frame_at: None,
             wheel_accum: 0.0,
@@ -5731,6 +5742,7 @@ impl App {
     }
 
     fn release_window_resources(&mut self) {
+        self.flush_config();
         for pw in &mut self.satellites {
             drop(pw.a11y.take());
             if let Some(renderer) = pw.renderer.take() {
@@ -10436,6 +10448,12 @@ impl App {
         self.redraw();
     }
 
+    fn flush_config(&mut self) {
+        if self.config_flush_at.take().is_some() {
+            self.save_config();
+        }
+    }
+
     fn save_config(&self) {
         // never persist a partial file: renderer-owned keys would be dropped and
         // fall back to defaults on the next load. always read the MAIN window's
@@ -10580,8 +10598,8 @@ impl App {
         }
         // A failed history or layout write must leave the preceding snapshot
         // intact. Layout-only saves never capture new buffer contents.
-        let previous = read_text_file(&path, MAX_STARTUP_TEXT_BYTES)
-            .and_then(|text| session::SessionFile::parse(&text));
+        let saved = read_text_file(&path, MAX_STARTUP_TEXT_BYTES);
+        let previous = saved.as_deref().and_then(session::SessionFile::parse);
         let result = session::commit_snapshot(
             buffers_dir().as_deref(),
             with_buffers && self.persisted.restore_contents && !self.elevated(),
@@ -10590,7 +10608,7 @@ impl App {
                 let snap = self.session_snapshot(staged)?;
                 Ok((!snap.windows.is_empty()).then(|| snap.to_json_string()))
             },
-            |bytes| write_atomic(&path, bytes),
+            |bytes| write_changed(&path, saved.as_deref(), bytes),
         );
         if let Err(error) = result {
             log::warn!("could not save the session: {error}");
@@ -13059,7 +13077,8 @@ impl App {
         }
         self.relayout_all();
         self.redraw();
-        self.save_config();
+        // a wheel zooms in many quick steps; one write follows the last
+        self.config_flush_at = Some(Instant::now() + Duration::from_millis(750));
     }
 
     /// move focus to the nearest pane in direction (dx, dy)
@@ -14339,6 +14358,9 @@ impl ApplicationHandler<UserEvent> for App {
                 self.write_session(false);
             }
         }
+        if self.config_flush_at.is_some_and(|t| Instant::now() >= t) {
+            self.flush_config();
+        }
         if let Some(t) = self.find_refresh_at
             && Instant::now() >= t
         {
@@ -14522,8 +14544,11 @@ impl ApplicationHandler<UserEvent> for App {
         let notice_ms: Option<u64> = self
             .notice_until
             .map(|t| t.saturating_duration_since(Instant::now()).as_millis() as u64 + 10);
-        let session_ms: Option<u64> = self
+        let save_ms: Option<u64> = self
             .session_flush_at
+            .into_iter()
+            .chain(self.config_flush_at)
+            .min()
             .map(|t| t.saturating_duration_since(Instant::now()).as_millis() as u64 + 1);
         let find_ms: Option<u64> = self
             .find_refresh_at
@@ -14557,7 +14582,7 @@ impl ApplicationHandler<UserEvent> for App {
             .chain(sat_sync_ms)
             .chain(hold_ms)
             .chain(notice_ms)
-            .chain(session_ms)
+            .chain(save_ms)
             .chain(find_ms)
             .chain(drive_ms)
             .chain(kwin_ms)
@@ -14860,6 +14885,17 @@ mod tests {
         write_atomic(&path, b"old").unwrap();
         write_atomic(&path, b"new").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_session_that_says_the_same_is_not_written_again() {
+        let path = std::env::temp_dir().join(format!("termie-unchanged-{}", std::process::id()));
+        std::fs::write(&path, "left alone").unwrap();
+        write_changed(&path, Some("one tab"), b"one tab").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"left alone");
+        write_changed(&path, Some("one tab"), b"two tabs").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"two tabs");
         std::fs::remove_file(path).unwrap();
     }
 
