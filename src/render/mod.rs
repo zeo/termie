@@ -2923,6 +2923,32 @@ impl Renderer {
         }
     }
 
+    /// how long each finish signal in the tab strip has been running
+    fn running_signals(&self) -> impl Iterator<Item = f32> {
+        let shown = move |i: usize| i != self.active_tab && matches!(self.tab_status.get(i), Some(2 | 4));
+        let started = self.tab_signal.iter().enumerate().filter(move |(i, _)| shown(*i));
+        started.filter_map(|(_, since)| since.map(|t| t.elapsed().as_secs_f32()))
+    }
+
+    /// ms until a grid size readout or a finished tab's rail, which hold still
+    /// for a while, are due to go
+    pub fn hold_wake_ms(&self) -> Option<u64> {
+        let readout = self.size_flash.map(|t| motion::SIZE_READOUT - t.elapsed().as_secs_f32());
+        let rails = self.running_signals().map(|t| motion::SIGNAL_DRAW + motion::SIGNAL_HOLD - t);
+        let left = readout.into_iter().chain(rails).filter(|left| *left > 0.0).reduce(f32::min)?;
+        Some((left * 1000.0) as u64 + 1)
+    }
+
+    /// drop a grid size readout that has had its time. true when it did, and
+    /// the window needs a frame without it
+    pub fn expire_size_readout(&mut self) -> bool {
+        let over = self.size_flash.is_some_and(|t| t.elapsed().as_secs_f32() >= motion::SIZE_READOUT);
+        if over {
+            self.size_flash = None;
+        }
+        over
+    }
+
     /// any renderer-owned animation is in flight, so the caller keeps a ~60fps
     /// tick alive until everything settles
     pub fn animating(&self) -> bool {
@@ -2932,15 +2958,15 @@ impl Renderer {
             || live(self.tab_slide.map(|(_, t)| t), motion::TAB_RAIL)
             || (self.overlay_shown && live(self.overlay_since, motion::OVERLAY))
             || live(self.focus_prev.map(|(_, t)| t), motion::FOCUS)
-            || live(self.size_flash, 1.0)
             || (self.pane_menu_view.is_some() && live(self.menu_hover.map(|(_, t)| t), motion::HOVER_IN))
             || self.welcome.is_some_and(|(start, gone)| {
                 live(Some(start), motion::WELCOME_DISSOLVE_AT + motion::WELCOME_DISSOLVE) || live(gone, motion::WELCOME_OUT)
             })
-            || self
-                .tab_signal
-                .iter()
-                .any(|s| live(*s, motion::SIGNAL_DRAW + motion::SIGNAL_HOLD + motion::SIGNAL_SETTLE))
+            || self.running_signals().any(|t| {
+                let held = motion::SIGNAL_DRAW + motion::SIGNAL_HOLD;
+                // a few ticks past the end, so that the rail holds at its full width
+                t < motion::SIGNAL_DRAW + 0.05 || (held..held + motion::SIGNAL_SETTLE).contains(&t)
+            })
     }
 
     /// slow ambient wakeups the idle loop still owes: the running dot's breath
@@ -5445,7 +5471,7 @@ impl Renderer {
             // a resize shows the grid size for a beat; otherwise the focused
             // pane's command: a breathing dot and timer while it runs, then
             // its result and how long it took
-            let sizing = self.size_flash.is_some_and(|t| t.elapsed().as_secs_f32() < 1.0);
+            let sizing = self.size_flash.is_some_and(|t| t.elapsed().as_secs_f32() < motion::SIZE_READOUT);
             if sizing {
                 let text = &self.status_size.2;
                 let tw = self.text_w(FontId::Small, text, st_track);
@@ -9106,6 +9132,38 @@ mod hit_tests {
         assert!(tl.newtab_menu.0 + tl.newtab_menu.2 <= split);
         r.set_ui_factor(9.0);
         assert!((r.title_bar_h - bar * 3.0).abs() <= 1.0, "the factor clamps at 3");
+    }
+
+    #[test]
+    fn a_size_readout_and_a_finished_tab_need_no_frames_while_they_hold() {
+        let _gpu = gpu_serial();
+        let Some(mut r) = headless() else {
+            return;
+        };
+        r.settle_reveal();
+        r.set_tabs(vec!["build".into(), "logs".into()], 0);
+        assert!(!r.animating() && r.hold_wake_ms().is_none());
+        r.resize(500, 300);
+        assert!(!r.animating() && !r.expire_size_readout());
+        assert!(r.hold_wake_ms().is_some_and(|ms| ms <= 1001));
+        r.size_flash = Instant::now().checked_sub(std::time::Duration::from_secs(1));
+        assert!(r.expire_size_readout() && !r.expire_size_readout());
+        assert!(r.hold_wake_ms().is_none());
+
+        r.set_tab_status(vec![0, 1]);
+        r.set_tab_status(vec![0, 2]);
+        for (at, moving) in [(0.1, true), (1.0, false), (2.0, false), (2.45, true), (2.8, false)] {
+            r.tab_signal_at(1, at);
+            assert_eq!(r.animating(), moving, "{at}");
+            assert_eq!(r.hold_wake_ms().is_some(), at < 2.4, "{at}");
+        }
+        // nothing is drawn for a tab that was opened or looked at since
+        r.tab_signal_at(1, 1.0);
+        r.active_tab = 1;
+        assert!(r.hold_wake_ms().is_none());
+        r.active_tab = 0;
+        r.set_tab_status(vec![0, 0]);
+        assert!(r.hold_wake_ms().is_none());
     }
 
     #[test]

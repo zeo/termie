@@ -14415,6 +14415,13 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
         }
+        for pw in std::iter::once(&mut self.pw).chain(&mut self.satellites) {
+            if let (Some(w), Some(r)) = (pw.window.as_ref(), pw.renderer.as_mut())
+                && r.expire_size_readout()
+            {
+                w.request_redraw();
+            }
+        }
         // keep torn-off windows' animations (reveal/hover/tab-slide/overlay)
         // ticking — about_to_wait only drives self.pw, so a satellite animation
         // would otherwise stall until the next incidental event. their redraws
@@ -14507,6 +14514,10 @@ impl ApplicationHandler<UserEvent> for App {
         let sat_ms = sat_anim.then_some(16u64);
         let sat_sync_ms =
             sat_sync_due.map(|t| t.saturating_duration_since(Instant::now()).as_millis() as u64 + 1);
+        let hold_ms = std::iter::once(&self.pw)
+            .chain(&self.satellites)
+            .filter_map(|pw| pw.renderer.as_ref()?.hold_wake_ms())
+            .min();
         // a live notice must wake the loop at its expiry even when otherwise idle
         let notice_ms: Option<u64> = self
             .notice_until
@@ -14544,6 +14555,7 @@ impl ApplicationHandler<UserEvent> for App {
             .into_iter()
             .chain(sat_ms)
             .chain(sat_sync_ms)
+            .chain(hold_ms)
             .chain(notice_ms)
             .chain(session_ms)
             .chain(find_ms)

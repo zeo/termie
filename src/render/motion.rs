@@ -10,6 +10,8 @@ pub const FOCUS: f32 = 0.16;
 pub const SIGNAL_DRAW: f32 = 0.40;
 pub const SIGNAL_HOLD: f32 = 2.0;
 pub const SIGNAL_SETTLE: f32 = 0.30;
+/// how long the grid size shows after a resize
+pub const SIZE_READOUT: f32 = 1.0;
 pub const RUNNING_PULSE: f32 = 1.2;
 pub const BELL: f32 = 0.60;
 /// the once-ever welcome: the badge settles in, winks, then dissolves while
