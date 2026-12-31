@@ -4797,7 +4797,6 @@ impl Renderer {
 
     #[allow(non_snake_case)]
     fn build(&mut self, panes: &[PaneView], focused: bool, maximized: bool, bare: bool) -> Vec<Instance> {
-        self.atlas.begin_frame();
         // chrome colors come from the active theme's palette
         let INK_0 = self.palette.ink0;
         let INK_3 = self.palette.ink3;
@@ -7240,7 +7239,14 @@ impl Renderer {
         maximized: bool,
         bare: bool,
     ) -> (Vec<Instance>, Option<Vec<[u32; 4]>>) {
-        let instances = self.build(panes, focused, maximized, bare);
+        self.atlas.begin_frame();
+        let repacks = self.atlas.repacks;
+        let mut instances = self.build(panes, focused, maximized, bare);
+        if self.atlas.repacks != repacks {
+            // the quads from before the repack point at glyphs that have moved
+            self.scratch = instances;
+            instances = self.build(panes, focused, maximized, bare);
+        }
         self.atlas.release_frame_fonts();
         let atlas_replaced = self.upload_atlas();
         let mut changed = None;
@@ -8711,6 +8717,28 @@ mod gpu_tests {
         let individual = r.render_rgba(&[pane], true, false, false).unwrap();
         assert!(r.scratch.len() > count);
         assert!(individual == merged);
+    }
+
+    #[test]
+    fn a_frame_that_repacks_the_atlas_draws_all_its_text() {
+        let Some((mut r, _guard)) = super::headless_for_tests(960, 320, 1.25) else {
+            return;
+        };
+        r.settle_reveal();
+        r.set_cursor_blink(false);
+        let rect = r.content_rect();
+        let (_, _, cols, rows) = r.pane_metrics(rect);
+        let mut term = super::Terminal::new(rows, cols);
+        vte::Parser::new().advance(&mut term, b"$ icat photo.png\r\n");
+        // wider than the atlas starts out, so placing it repacks everything
+        let photo = term.images.insert(1200, 40, vec![200; 1200 * 40 * 4]);
+        term.grid.place_image(photo, 0, 0, 0);
+        let pane = super::PaneView {
+            term: &term, rect, focused: true, sel: None, flash: 0.0, link: None, theme: None, status: 0, preedit: None,
+        };
+        let first = r.render_rgba(std::slice::from_ref(&pane), true, false, false).unwrap();
+        assert_eq!(r.atlas_gpu_dim, 2048);
+        assert!(r.render_rgba(&[pane], true, false, false).unwrap() == first);
     }
 
     /// feed `steps` to a busy or blinking pane, compare each frame with a whole

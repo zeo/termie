@@ -206,6 +206,8 @@ pub struct GlyphAtlas {
     /// an image miss already forced a repack this frame; further image misses
     /// wait for the next frame instead of ping-ponging full repacks per cell
     image_repacked_this_frame: bool,
+    /// how many times a full atlas started over
+    pub(super) repacks: u32,
     /// a font system holding only the content family, shaping ligature runs;
     /// harfrust builds every gsub/gpos lookup of a face on its first full
     /// shape and keeps them as long as the face is cached, so runs shape here
@@ -316,6 +318,7 @@ impl GlyphAtlas {
             cluster_key: String::new(),
             image_cache: FxHashMap::default(),
             image_repacked_this_frame: false,
+            repacks: 0,
             run_fonts: None,
             shaped_fully: false,
             scaled: false,
@@ -577,6 +580,7 @@ impl GlyphAtlas {
     /// a dimension change replaces both gpu textures, and a used shelf gets
     /// a cleared texture of its own
     fn repack_at(&mut self, dim: u32) {
+        self.repacks = self.repacks.wrapping_add(1);
         self.dim = dim;
         self.mono_reset |= self.mono_shelf != Shelf::new();
         self.color_reset |= self.color_shelf != Shelf::new();
