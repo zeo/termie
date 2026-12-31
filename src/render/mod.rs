@@ -4767,9 +4767,12 @@ impl Renderer {
                     bold: false,
                     italic: false,
                 }) {
-                    // the sans pen runs fractional; snapping each glyph keeps
-                    // its stems on whole pixels so small text stays crisp
-                    let gx = if sans { (x + g.left).round() } else { x + g.left };
+                    // the pen runs fractional; snapping each glyph keeps its
+                    // stems on whole pixels so small text stays crisp. half a
+                    // pixel of tracking puts every other monospace letter
+                    // right between two, where the gpu may double one column
+                    // of it and drop another
+                    let gx = if sans { (x + g.left).round() } else { (x + g.left - 0.5).ceil() };
                     out.push(Instance {
                         pos: [gx, y_top + m.ascent - g.top],
                         size: [g.width, g.height],
@@ -7790,6 +7793,18 @@ mod tests {
         // the last quad is close enough to the 30 rows before it to share a draw
         assert_eq!(super::quads_inside(&quads, [0, 680, 5, 980]).len(), 1);
         assert_eq!(super::quads_inside(&quads, [900, 0, 950, 1000]), []);
+    }
+
+    #[test]
+    fn tracked_letters_land_on_whole_pixels() {
+        let mut atlas = GlyphAtlas::new(14.0, 13.0, 1.0, None, 1.32);
+        let pitch = atlas.metrics(FontId::Chrome).cell_w;
+        let mut out = Vec::new();
+        let end = Renderer::draw_text(&mut atlas, &mut out, FontId::Chrome, 20.0, 0.0, "oooo", super::Rgb::new(1, 2, 3), 1.0, 0.5);
+        assert_eq!(end, 20.0 + 4.0 * (pitch + 0.5));
+        let steps: Vec<f32> = out.windows(2).map(|pair| pair[1].pos[0] - pair[0].pos[0]).collect();
+        assert_eq!(steps, [pitch, pitch + 1.0, pitch]);
+        assert!(out.iter().all(|letter| letter.pos[0].fract() == 0.0));
     }
 
     #[test]
