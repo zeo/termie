@@ -191,6 +191,79 @@ fn write_changed(path: &Path, saved: Option<&str>, bytes: &[u8]) -> std::io::Res
     write_atomic(path, bytes)
 }
 
+/// writes to disk that run off the ui thread in the order they were asked for,
+/// because syncing a file can take many frames on a slow or busy disk
+#[derive(Default)]
+struct Saves {
+    last: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Saves {
+    fn push(&mut self, save: impl FnOnce() + Send + 'static) {
+        let earlier = self.last.take();
+        let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+            if let Some(earlier) = earlier {
+                let _ = earlier.join();
+            }
+            save();
+        });
+        // the job goes over a channel so that it is still here to run when no
+        // thread can be started
+        let (hand_over, jobs) = std::sync::mpsc::sync_channel::<Box<dyn FnOnce() + Send>>(1);
+        let worker = std::thread::Builder::new().name("save".into()).spawn(move || {
+            if let Ok(job) = jobs.recv() {
+                job();
+            }
+        });
+        match worker {
+            Ok(worker) => {
+                let _ = hand_over.send(job);
+                self.last = Some(worker);
+            }
+            Err(_) => job(),
+        }
+    }
+
+    /// wait until everything asked for so far is on disk
+    fn finish(&mut self) {
+        if let Some(last) = self.last.take() {
+            let _ = last.join();
+        }
+    }
+}
+
+impl Drop for Saves {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// replace the saved session with what `snapshot` returns. a failed history or
+/// layout write leaves the preceding one intact
+fn publish_session(
+    save_history: bool,
+    snapshot: impl FnOnce(Option<&mut session::StagedBuffers<'_>>) -> std::io::Result<Option<String>>,
+) {
+    let Some(path) = session_path() else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = ensure_user_dir(dir);
+    }
+    let saved = read_text_file(&path, MAX_STARTUP_TEXT_BYTES);
+    let previous = saved.as_deref().and_then(session::SessionFile::parse);
+    let result = session::commit_snapshot(
+        buffers_dir().as_deref(),
+        save_history,
+        previous.iter().flat_map(session::SessionFile::buffer_names),
+        snapshot,
+        |bytes| write_changed(&path, saved.as_deref(), bytes),
+    );
+    if let Err(error) = result {
+        log::warn!("could not save the session: {error}");
+    }
+}
+
 fn wheel_uses_local_scrollback(using_alt: bool, has_scrollback: bool) -> bool {
     !using_alt || has_scrollback
 }
@@ -4907,6 +4980,7 @@ struct App {
     session_flush_at: Option<Instant>,
     /// when a zoom that may still be going on is written to the config
     config_flush_at: Option<Instant>,
+    saves: Saves,
     /// when the status-bar notification readout (OSC 9/777 text) expires
     notice_until: Option<Instant>,
     /// when the idle blink or running-dot frame is next due
@@ -5051,6 +5125,7 @@ impl App {
             session_dirty: false,
             session_flush_at: None,
             config_flush_at: None,
+            saves: Saves::default(),
             notice_until: None,
             idle_frame_at: None,
             wheel_accum: 0.0,
@@ -10454,7 +10529,7 @@ impl App {
         }
     }
 
-    fn save_config(&self) {
+    fn save_config(&mut self) {
         // never persist a partial file: renderer-owned keys would be dropped and
         // fall back to defaults on the next load. always read the MAIN window's
         // renderer (a satellite may be swapped into self.pw when this is called)
@@ -10467,9 +10542,6 @@ impl App {
         let Some(path) = config_path() else {
             return;
         };
-        if let Some(dir) = path.parent() {
-            let _ = ensure_user_dir(dir);
-        }
         let c = &self.config;
         let p = config::Persisted {
             scrollback: c.scrollback,
@@ -10495,7 +10567,13 @@ impl App {
             // previewing another font or still using a temporary fallback.
             ..self.persisted.clone()
         };
-        let _ = write_atomic(&path, config::render(&p).as_bytes());
+        let text = config::render(&p);
+        self.saves.push(move || {
+            if let Some(dir) = path.parent() {
+                let _ = ensure_user_dir(dir);
+            }
+            let _ = write_atomic(&path, text.as_bytes());
+        });
     }
 
     /// build a snapshot of every live window, tab and split tree for
@@ -10583,44 +10661,34 @@ impl App {
         self.session_flush_at = Some(Instant::now() + Duration::from_millis(750));
     }
 
-    /// write the session atomically (temp + rename) so a reader never sees a
+    /// write the layout atomically (temp + rename) so a reader never sees a
     /// half-written file; never clobber a good session with an empty one, nor
     /// with an ad-hoc folder/command window that shouldn't persist
-    fn write_session(&self, with_buffers: bool) {
+    fn save_layout(&mut self) {
         if self.session_ephemeral {
             return;
         }
-        let Some(path) = session_path() else {
-            return;
-        };
-        if let Some(dir) = path.parent() {
-            let _ = ensure_user_dir(dir);
-        }
-        // A failed history or layout write must leave the preceding snapshot
-        // intact. Layout-only saves never capture new buffer contents.
-        let saved = read_text_file(&path, MAX_STARTUP_TEXT_BYTES);
-        let previous = saved.as_deref().and_then(session::SessionFile::parse);
-        let result = session::commit_snapshot(
-            buffers_dir().as_deref(),
-            with_buffers && self.persisted.restore_contents && !self.elevated(),
-            previous.iter().flat_map(session::SessionFile::buffer_names),
-            |staged| {
-                let snap = self.session_snapshot(staged)?;
-                Ok((!snap.windows.is_empty()).then(|| snap.to_json_string()))
-            },
-            |bytes| write_changed(&path, saved.as_deref(), bytes),
-        );
-        if let Err(error) = result {
-            log::warn!("could not save the session: {error}");
+        if let Ok(snap) = self.session_snapshot(None)
+            && !snap.windows.is_empty()
+        {
+            let text = snap.to_json_string();
+            self.saves.push(move || publish_session(false, |_| Ok(Some(text))));
         }
     }
 
-    /// flush the current session now (clean-exit path) so the latest layout —
-    /// even an unmutated fresh one — is saved for next launch
+    /// flush the current session now (clean-exit path), pane histories included,
+    /// so the latest layout, even an unmutated fresh one, is saved for next launch
     fn flush_session_now(&mut self) {
         self.session_dirty = false;
         self.session_flush_at = None;
-        self.write_session(true);
+        self.saves.finish();
+        if self.session_ephemeral {
+            return;
+        }
+        publish_session(self.persisted.restore_contents && !self.elevated(), |staged| {
+            let snap = self.session_snapshot(staged)?;
+            Ok((!snap.windows.is_empty()).then(|| snap.to_json_string()))
+        });
     }
 
     /// Restore the healthy parts of a saved window. Return whether every shell
@@ -14355,7 +14423,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.session_flush_at = None;
             if self.session_dirty {
                 self.session_dirty = false;
-                self.write_session(false);
+                self.save_layout();
             }
         }
         if self.config_flush_at.is_some_and(|t| Instant::now() >= t) {
@@ -14897,6 +14965,31 @@ mod tests {
         write_changed(&path, Some("one tab"), b"two tabs").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"two tabs");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn saves_run_in_order_without_holding_up_the_caller() {
+        let done = Arc::new(Mutex::new(Vec::new()));
+        let (release, disk) = std::sync::mpsc::channel::<()>();
+        let mut saves = Saves::default();
+        let first = Arc::clone(&done);
+        saves.push(move || {
+            disk.recv().unwrap();
+            first.lock().unwrap().push(0);
+        });
+        for n in 1..4 {
+            let done = Arc::clone(&done);
+            saves.push(move || done.lock().unwrap().push(n));
+        }
+        assert!(done.lock().unwrap().is_empty());
+        release.send(()).unwrap();
+        saves.finish();
+        assert_eq!(*done.lock().unwrap(), [0, 1, 2, 3]);
+
+        let last = Arc::clone(&done);
+        saves.push(move || last.lock().unwrap().push(4));
+        drop(saves);
+        assert_eq!(*done.lock().unwrap(), [0, 1, 2, 3, 4]);
     }
 
     #[cfg(unix)]
