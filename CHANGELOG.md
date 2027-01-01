@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.6.3 - 2027-01-02
+
+### Memory and speed
+- Large output takes about half the work on the UI thread.
+- Selecting text, moving over tabs and buttons, and waiting on a running command redraw only what changed. A size readout or a finished background tab draws nothing while it holds still.
+- Saving the layout or the settings no longer freezes the window when the disk is busy, and a save with nothing new is skipped. A new text size is saved 750 ms after the last zoom step, so a crash right after zooming loses it.
+- The download is about 3 MB smaller: icons shared by the font's four styles are stored once.
+- Without a GPU, drawing a whole frame takes about half the CPU time.
+
+### Fixes
+- Text no longer goes missing when a large image or many new characters fill the glyph atlas.
+- Tab titles and the status bar keep every letter whole at 100 to 150% scaling.
+- Making the window narrower no longer adds blank rows after lines erased in color, as grep and gcc print them.
+- The grid size leaves the status bar on time in a window without focus.
+
+### Security
+- A launch handed to the running window goes only to a pipe your own account owns.
+- zbus 5.19.3 and zvariant 5.15.2, for RUSTSEC-2026-0724, RUSTSEC-2026-0740, RUSTSEC-2026-0741 and RUSTSEC-2026-0752.
+
 ## 0.6.2 - 2026-12-27
 
 ### Memory and speed
