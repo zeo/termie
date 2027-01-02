@@ -69,6 +69,9 @@ const MAX_LOCAL_PLUGINS: usize = 128;
 /// a present waits for a 60 Hz display. bytes, not reads: a linux pty hands
 /// out at most 4 KiB a read, and 64 of those run dry within one frame
 const MAX_PENDING_PTY_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+/// how long the ui thread keeps taking output while a shell writes more. from
+/// then on it takes at most one more queue of it before input and a frame
+const PTY_OUTPUT_PASS: Duration = Duration::from_millis(16);
 /// what the smallest read is charged, bounding the events those bytes make
 const MIN_PTY_OUTPUT_CHARGE: usize = 1024;
 const MAX_PENDING_PLUGIN_EVENTS: usize = 16;
@@ -89,8 +92,29 @@ fn plugin_can_add_subscription(subscriptions: &[(usize, String)], plugin: usize,
 
 struct EventBudget {
     limit: usize,
-    pending: Mutex<usize>,
+    /// how long handled events make room at once. after that, room opens up
+    /// when the event loop comes round: some loops take events until there are
+    /// none left, and threads that send as fast would keep it from input and
+    /// painting
+    pass: Duration,
+    charges: Mutex<Charges>,
     drained: Condvar,
+}
+
+#[derive(Default)]
+struct Charges {
+    held: usize,
+    /// the part of `held` that waits for the end of the pass
+    handled: usize,
+    /// when the first event of this pass was handled
+    pass_start: Option<Instant>,
+}
+
+impl Charges {
+    fn end_pass(&mut self) {
+        self.held = self.held.saturating_sub(std::mem::take(&mut self.handled));
+        self.pass_start = None;
+    }
 }
 
 struct EventPermit {
@@ -99,29 +123,56 @@ struct EventPermit {
 }
 
 impl EventBudget {
-    fn new(limit: usize) -> Arc<Self> {
-        Arc::new(Self {
-            limit,
-            pending: Mutex::new(0),
-            drained: Condvar::new(),
-        })
+    /// dragging a window on windows runs a loop of the system's that never
+    /// comes round to ours, so a full budget opens up after this long anyway
+    const LONGEST_PASS: Duration = Duration::from_millis(50);
+
+    fn new(limit: usize, pass: Duration) -> Arc<Self> {
+        Arc::new(Self { limit, pass, charges: Mutex::default(), drained: Condvar::new() })
+    }
+
+    fn charges(&self) -> std::sync::MutexGuard<'_, Charges> {
+        self.charges.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn acquire(self: &Arc<Self>, cost: usize) -> EventPermit {
-        let mut pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        while *pending + cost > self.limit {
-            pending = self.drained.wait(pending).unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut charges = self.charges();
+        while charges.held + cost > self.limit {
+            let (woken, wait) = self
+                .drained
+                .wait_timeout(charges, Self::LONGEST_PASS)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            charges = woken;
+            if wait.timed_out() {
+                charges.end_pass();
+            }
         }
-        *pending += cost;
+        charges.held += cost;
         EventPermit { budget: Arc::clone(self), cost }
+    }
+
+    fn end_pass(&self) {
+        let mut charges = self.charges();
+        let waited_for = charges.handled > 0;
+        charges.end_pass();
+        drop(charges);
+        if waited_for {
+            self.drained.notify_all();
+        }
     }
 }
 
 impl Drop for EventPermit {
     fn drop(&mut self) {
-        let mut pending = self.budget.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        *pending = pending.saturating_sub(self.cost);
-        self.budget.drained.notify_all();
+        let mut charges = self.budget.charges();
+        let start = *charges.pass_start.get_or_insert_with(Instant::now);
+        if start.elapsed() < self.budget.pass {
+            charges.held = charges.held.saturating_sub(self.cost);
+            drop(charges);
+            self.budget.drained.notify_all();
+        } else {
+            charges.handled += self.cost;
+        }
     }
 }
 
@@ -5044,7 +5095,7 @@ impl App {
         let kwin_drag_bridge = win::KwinDragBridge::new(proxy.clone());
         App {
             proxy,
-            pty_output_budget: EventBudget::new(MAX_PENDING_PTY_OUTPUT_BYTES),
+            pty_output_budget: EventBudget::new(MAX_PENDING_PTY_OUTPUT_BYTES, PTY_OUTPUT_PASS),
             kitty_demo_pending: cli.kitty_demo,
             cli,
             #[cfg(windows)]
@@ -5857,7 +5908,7 @@ impl App {
             // the index this plugin will occupy once pushed
             let idx = self.plugins.len();
             let proxy = self.proxy.clone();
-            let budget = EventBudget::new(MAX_PENDING_PLUGIN_EVENTS);
+            let budget = EventBudget::new(MAX_PENDING_PLUGIN_EVENTS, Duration::MAX);
             let on_msg = move |msg| {
                 let permit = budget.acquire(1);
                 let _ = proxy.send_event(UserEvent::Plugin { id: idx, msg, _permit: permit });
@@ -14150,6 +14201,8 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        // the shells can write on while this event is handled or painted
+        self.pty_output_budget.end_pass();
         // events for a torn-off window go to its satellite handler
         if self.pw.window.as_ref().map(|w| w.id()) != Some(id) {
             if let Some(idx) = self.satellite_for(id) {
@@ -14312,6 +14365,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.pty_output_budget.end_pass();
         // resource teardown is unsafe while a cross-window mouse callback is active
         self.retired_windows.clear();
         // refresh the screen-reader tree (no-op unless an assistive tech is on)
@@ -14793,7 +14847,7 @@ fn main() -> Result<()> {
     let proxy = event_loop.create_proxy();
     if let Some(server) = launch_server {
         let launch_proxy = proxy.clone();
-        let launch_budget = EventBudget::new(MAX_PENDING_LAUNCH_EVENTS);
+        let launch_budget = EventBudget::new(MAX_PENDING_LAUNCH_EVENTS, Duration::MAX);
         server.start(move |request| {
             if request.remote {
                 let (reply, answer) = std::sync::mpsc::channel();
@@ -15042,7 +15096,7 @@ mod tests {
     #[test]
     fn pty_output_backpressure_releases_after_event_handling() {
         const READ: usize = 32 * 1024;
-        let budget = EventBudget::new(MAX_PENDING_PTY_OUTPUT_BYTES);
+        let budget = EventBudget::new(MAX_PENDING_PTY_OUTPUT_BYTES, Duration::MAX);
         let mut permits: Vec<_> = (0..MAX_PENDING_PTY_OUTPUT_BYTES / READ).map(|_| budget.acquire(READ)).collect();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let waiting_budget = Arc::clone(&budget);
@@ -15053,6 +15107,24 @@ mod tests {
         drop(permits.pop());
         drop(rx.recv_timeout(Duration::from_secs(1)).expect("release one output slot"));
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn output_handled_in_one_pass_makes_room_in_the_next() {
+        let budget = EventBudget::new(4, Duration::ZERO);
+        let fill = || drop((0..4).map(|_| budget.acquire(1)).collect::<Vec<_>>());
+        fill();
+        assert_eq!(budget.charges().held, 4, "a shell that writes on has to wait for the loop");
+        let waiting = budget.acquire(1);
+        assert_eq!(budget.charges().held, 1, "but not for good when the loop doesn't come round");
+        budget.end_pass();
+        assert_eq!(budget.charges().held, 1, "output not handled yet keeps its room");
+        drop(waiting);
+        budget.end_pass();
+        assert_eq!(budget.charges().held, 0);
+        fill();
+        budget.end_pass();
+        assert_eq!(budget.charges().held, 0);
     }
 
     #[test]
