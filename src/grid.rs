@@ -2232,6 +2232,7 @@ impl Grid {
         // cursor's logical line index + character offset within it
         let mut logical = Vec::with_capacity(physical.len());
         let mut total_rows = 0usize;
+        let mut scratch = Vec::new();
         let mut prompt_offsets: Vec<(usize, usize, usize, u8)> = Vec::with_capacity(prompt_rows.len());
         let mut placement_offsets: Vec<(usize, usize, Placement)> =
             Vec::with_capacity(placement_rows.len());
@@ -2285,7 +2286,7 @@ impl Grid {
                         }
                         continue;
                     }
-                    for cell in line.iter().rev() {
+                    for cell in line.read_cells(&mut scratch).iter().rev() {
                         if len == keep || *cell != Cell::default() {
                             break 'trim;
                         }
